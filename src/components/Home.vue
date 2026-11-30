@@ -18,6 +18,62 @@ import axios from "axios";
 import ElementPlus from "element-plus";
 import { ElCard, ElMessage } from "element-plus";
 
+const FLOW_LAYER_SRC = "/js/CanvasFlowmapLayer.js";
+
+function scriptFailureDetail(reason) {
+  if (reason && typeof reason.message === "string" && reason.message) {
+    return reason.message;
+  }
+  if (reason && typeof reason.type === "string" && reason.type) {
+    return reason.type + " event";
+  }
+  return "";
+}
+
+function scriptLoadError(reason) {
+  const detail = scriptFailureDetail(reason);
+  const message = detail
+    ? "Failed to load " + FLOW_LAYER_SRC + " (" + detail + ")"
+    : "Failed to load " + FLOW_LAYER_SRC;
+  return new Error(message);
+}
+
+function discardFailedScript(vm) {
+  if (typeof vm.$unloadScript === "function") {
+    return Promise.resolve(vm.$unloadScript(FLOW_LAYER_SRC));
+  }
+  if (
+    typeof document !== "undefined" &&
+    typeof document.querySelector === "function"
+  ) {
+    const el = document.querySelector('script[src="' + FLOW_LAYER_SRC + '"]');
+    if (el && el.parentNode) {
+      el.parentNode.removeChild(el);
+    }
+  }
+  return Promise.resolve();
+}
+
+function loadFlowLayerScript(vm) {
+  return Promise.resolve(vm.$loadScript(FLOW_LAYER_SRC)).then(
+    (loaded) => loaded,
+    (reason) =>
+      Promise.resolve(discardFailedScript(vm)).then(
+        () => {
+          throw scriptLoadError(reason);
+        },
+        (unloadReason) => {
+          const error = scriptLoadError(reason);
+          const unloadDetail = scriptFailureDetail(unloadReason);
+          error.message += unloadDetail
+            ? "; failed to remove the script element (" + unloadDetail + ")"
+            : "; failed to remove the script element";
+          throw error;
+        }
+      )
+  );
+}
+
 export default {
   data() {
     return {
@@ -25,6 +81,7 @@ export default {
     };
   },
   mounted() {
+    this.mapActive = true;
     L.Marker.prototype.options.icon = L.icon({
       iconUrl: icon,
       shadowUrl: iconShadow,
@@ -36,11 +93,11 @@ export default {
     L.tileLayer("http://{s}.tile.osm.org/{z}/{x}/{y}.png").addTo(this.map);
     const markers = new MarkerClusterGroup({ chunkedLoading: true });
     this.fullscreenLoading = true;
-    Promise.all([
-      this.$loadScript("/js/CanvasFlowmapLayer.js"),
-      axios.get("/api/cars"),
-    ])
+    Promise.all([loadFlowLayerScript(this), axios.get("/api/cars")])
       .then(([, response]) => {
+        if (!this.mapActive) {
+          return;
+        }
         // handle success
         console.log(response);
         ElMessage.success("地图载入成功！");
@@ -121,13 +178,20 @@ export default {
       .catch((err) => {
         // handle error
         console.log(err);
+        if (!this.mapActive) {
+          return;
+        }
         ElMessage.error(err?.response?.data.error ?? err.message);
       })
-      .then(() => {
-        // always executed
-        // loading.close();
+      .finally(() => {
         this.fullscreenLoading = false;
       });
+  },
+  beforeUnmount() {
+    this.mapActive = false;
+    if (this.map) {
+      this.map.remove();
+    }
   },
 };
 </script>
