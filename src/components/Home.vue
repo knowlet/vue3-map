@@ -38,20 +38,96 @@ function scriptLoadError(reason) {
   return new Error(message);
 }
 
-function discardFailedScript(vm) {
-  if (typeof vm.$unloadScript === "function") {
-    return Promise.resolve(vm.$unloadScript(FLOW_LAYER_SRC));
-  }
-  if (
+function scriptElementPresent() {
+  return (
     typeof document !== "undefined" &&
-    typeof document.querySelector === "function"
-  ) {
+    typeof document.querySelector === "function" &&
+    !!document.querySelector('script[src="' + FLOW_LAYER_SRC + '"]')
+  );
+}
+
+function unloadScriptElement(vm) {
+  if (typeof vm.$unloadScript === "function") {
+    return Promise.resolve().then(function () {
+      return vm.$unloadScript(FLOW_LAYER_SRC);
+    });
+  }
+  if (scriptElementPresent()) {
     const el = document.querySelector('script[src="' + FLOW_LAYER_SRC + '"]');
     if (el && el.parentNode) {
       el.parentNode.removeChild(el);
     }
   }
   return Promise.resolve();
+}
+
+function discardFailedScript(vm) {
+  // vue-plugin-load-script 2.0.1 rejects with no reason when the element is
+  // already gone. A remount can lose that race to the mount that removed it.
+  return unloadScriptElement(vm).then(
+    function () {},
+    function (unloadReason) {
+      if (!scriptElementPresent()) return;
+      return Promise.reject(unloadReason);
+    }
+  );
+}
+
+function timerHost() {
+  if (typeof globalThis !== "undefined" && globalThis) return globalThis;
+  return null;
+}
+
+// leaflet.markercluster 1.5.0 schedules each remaining chunk with setTimeout
+// and never clears that timer from clearLayers or onRemove. The callback then
+// reads getMinZoom on a map that removal has set to null. Record those timers
+// and drop them before map.remove().
+function trackChunkTimeouts(group) {
+  if (!group) return group;
+  if (typeof group.addLayers !== "function") {
+    group.cancelPendingChunks = function () {};
+    return group;
+  }
+  const host = timerHost();
+  const setTimer = host && host.setTimeout;
+  const clearTimer = host && host.clearTimeout;
+  if (typeof setTimer !== "function" || typeof clearTimer !== "function") {
+    group.cancelPendingChunks = function () {};
+    return group;
+  }
+  const pending = new Set();
+  let cancelled = false;
+  function trackedSetTimeout(fn, delay) {
+    const id = setTimer(function () {
+      pending.delete(id);
+      if (cancelled) return;
+      const previous = host.setTimeout;
+      host.setTimeout = trackedSetTimeout;
+      try {
+        fn();
+      } finally {
+        host.setTimeout = previous;
+      }
+    }, delay);
+    pending.add(id);
+    return id;
+  }
+  const originalAddLayers = group.addLayers;
+  group.addLayers = function () {
+    const previous = host.setTimeout;
+    host.setTimeout = trackedSetTimeout;
+    try {
+      return originalAddLayers.apply(this, arguments);
+    } finally {
+      host.setTimeout = previous;
+    }
+  };
+  group.cancelPendingChunks = function () {
+    cancelled = true;
+    for (const id of pending) clearTimer(id);
+    pending.clear();
+  };
+  return group;
 }
 
 function loadFlowLayerScript(vm) {
@@ -91,7 +167,10 @@ export default {
       maxZoom: 12,
     }).setView([35, 110], 6);
     L.tileLayer("http://{s}.tile.osm.org/{z}/{x}/{y}.png").addTo(this.map);
-    const markers = new MarkerClusterGroup({ chunkedLoading: true });
+    const markers = trackChunkTimeouts(
+      new MarkerClusterGroup({ chunkedLoading: true })
+    );
+    this.markers = markers;
     this.fullscreenLoading = true;
     Promise.all([loadFlowLayerScript(this), axios.get("/api/cars")])
       .then(([, response]) => {
@@ -189,6 +268,9 @@ export default {
   },
   beforeUnmount() {
     this.mapActive = false;
+    if (this.markers && typeof this.markers.cancelPendingChunks === "function") {
+      this.markers.cancelPendingChunks();
+    }
     if (this.map) {
       this.map.remove();
     }

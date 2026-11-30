@@ -294,3 +294,189 @@ test('a script error after leaving the page does not notify', async () => {
   assert.equal(s.flows.length, 0);
   assert.equal(s.instance.fullscreenLoading, false);
 });
+
+test('a script element another mount already removed is a successful unload', async () => {
+  const document = createDocument();
+  const plugin = loadRealScriptPlugin(document);
+  const first = setup({
+    loadScript: plugin.$loadScript,
+    unloadScript: plugin.$unloadScript,
+  });
+  const second = setup({
+    loadScript: plugin.$loadScript,
+    unloadScript: plugin.$unloadScript,
+  });
+  const el = document.querySelector('script[src="' + FLOW_LAYER_SRC + '"]');
+  assert.ok(el);
+  el.dispatchEvent(new Event('error'));
+  await flush();
+  const message = 'Failed to load /js/CanvasFlowmapLayer.js (error event)';
+  assert.deepEqual(first.errors, [message]);
+  assert.deepEqual(second.errors, [message]);
+  assert.equal(document.querySelector('script[src="' + FLOW_LAYER_SRC + '"]'), null);
+  assert.equal(first.instance.fullscreenLoading, false);
+  assert.equal(second.instance.fullscreenLoading, false);
+  assert.equal(first.flows.length, 0);
+  assert.equal(second.flows.length, 0);
+});
+
+function element(tag) {
+  const node = {
+    tagName: String(tag).toUpperCase(),
+    style: {},
+    className: '',
+    childNodes: [],
+    appendChild(child) {
+      this.childNodes.push(child);
+      child.parentNode = this;
+      return child;
+    },
+    insertBefore(child) {
+      this.childNodes.push(child);
+      child.parentNode = this;
+      return child;
+    },
+    removeChild(child) {
+      return child;
+    },
+    setAttribute() {},
+    getAttribute() { return null; },
+    addEventListener() {},
+    removeEventListener() {},
+    getContext() { return {}; },
+  };
+  return node;
+}
+
+function loadInSandbox(sandbox, file) {
+  vm.runInNewContext(fs.readFileSync(file, 'utf8'), sandbox, { filename: file });
+}
+
+test('leaving the page during marker clustering does not throw on the next chunk', { timeout: 5000 }, async () => {
+  const sandbox = {
+    console,
+    setTimeout,
+    clearTimeout,
+    devicePixelRatio: 1,
+    navigator: { userAgent: 'node', platform: 'linux' },
+    document: {
+      documentElement: { style: {} },
+      body: element('body'),
+      createElement: element,
+      createElementNS(_ns, tag) { return element(tag); },
+    },
+  };
+  sandbox.window = sandbox;
+  sandbox.module = { exports: {} };
+  sandbox.exports = sandbox.module.exports;
+  loadInSandbox(sandbox, 'node_modules/leaflet/dist/leaflet-src.js');
+  const L = sandbox.module.exports;
+  sandbox.L = L;
+  L.Browser.touch = true;
+  sandbox.module = { exports: {} };
+  sandbox.exports = sandbox.module.exports;
+  loadInSandbox(sandbox, 'node_modules/leaflet.markercluster/dist/leaflet.markercluster-src.js');
+
+  const progress = [];
+  const state = {};
+  const Group = L.MarkerClusterGroup.extend({
+    initialize(options) {
+      L.MarkerClusterGroup.prototype.initialize.call(this, L.extend({}, options, {
+        chunkInterval: 0,
+        chunkDelay: 0,
+        chunkProgress(processed) {
+          progress.push(processed);
+          // addLayers schedules the next batch after this returns. Leave on
+          // the following microtask, while that timer is still pending.
+          if (processed === 200 && !state.left) {
+            queueMicrotask(() => {
+              state.left = true;
+              state.component.beforeUnmount.call(state.instance);
+            });
+          }
+        },
+      }));
+    },
+  });
+  const bounds = L.latLngBounds([[0, 0], [60, 140]]);
+  const layers = [];
+  const map = {
+    options: { crs: L.CRS.EPSG3857, zoomAnimation: false },
+    _zoom: 6,
+    _mapPane: { className: '' },
+    layers: [],
+    removed: false,
+    setView() { return this; },
+    getMinZoom() { return 4; },
+    getMaxZoom() { return 12; },
+    getBounds() { return bounds; },
+    project(latlng, zoom) { return L.CRS.EPSG3857.latLngToPoint(latlng, zoom); },
+    on() {},
+    off() {},
+    addLayer(layer) {
+      this.layers.push(layer);
+      if (layer && layer.onAdd && !layer._map) layer.onAdd(this);
+      return this;
+    },
+    removeLayer(layer) {
+      const index = this.layers.indexOf(layer);
+      if (index >= 0) this.layers.splice(index, 1);
+      if (layer && layer.onRemove && layer._map) layer.onRemove(this);
+      return this;
+    },
+    remove() {
+      this.removed = true;
+      const attached = this.layers.splice(0);
+      for (const layer of attached) {
+        if (layer && layer.onRemove) layer.onRemove(this);
+      }
+    },
+  };
+  const points = [];
+  for (let i = 0; i < 402; i++) {
+    points.push(L.marker([20 + (i % 50) * 0.2, 100 + (i % 40) * 0.2]));
+  }
+  const flow = L.layerGroup(points);
+  flow.addTo = function () { return this; };
+  L.canvasFlowmapLayer = function () { return flow; };
+  L.map = function () { return map; };
+  L.tileLayer = function () { return { addTo() {} }; };
+
+  const script = fs.readFileSync('src/components/Home.vue', 'utf8')
+    .match(/<script>([\s\S]*?)<\/script>/)[1]
+    .replace(/^import .*;\s*$/gm, '')
+    .replace('export default', 'module.exports =');
+  sandbox.module = { exports: {} };
+  sandbox.exports = sandbox.module.exports;
+  sandbox.console = { log() {}, error() {}, warn() {} };
+  sandbox.icon = '';
+  sandbox.iconShadow = '';
+  sandbox.MarkerClusterGroup = Group;
+  sandbox.axios = { get: () => Promise.resolve({ data: [] }) };
+  sandbox.ElMessage = {
+    success(value) { return RealElMessage.success(value); },
+    error(value) { return RealElMessage.error(value); },
+  };
+  vm.runInNewContext(script, sandbox, { filename: 'src/components/Home.vue' });
+  const component = sandbox.module.exports;
+  const instance = { fullscreenLoading: false, $loadScript: () => Promise.resolve() };
+  state.component = component;
+  state.instance = instance;
+  // The installed library yields only when elapsed time exceeds chunkInterval.
+  // A fixed clock makes the offset-200 check the first one that does.
+  let dateReads = 0;
+  function Clock() {}
+  Clock.prototype.getTime = function () {
+    dateReads += 1;
+    return dateReads <= 3 ? 0 : 1;
+  };
+  sandbox.Date = Clock;
+  component.mounted.call(instance);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await flush();
+  assert.deepEqual(progress, [200]);
+  assert.equal(map.removed, true);
+  assert.equal(instance.mapActive, false);
+  assert.equal(instance.markers._map, null);
+  assert.equal(instance.fullscreenLoading, false);
+});
