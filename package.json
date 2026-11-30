@@ -3,7 +3,7 @@
   "scripts": {
     "dev": "vite",
     "test": "node --test test/*.test.cjs",
-    "build": "node scripts/prepare-vue-tsc.js && vue-tsc --noEmit --skipLibCheck && vite build",
+    "build": "node scripts/vue-tsc.js --noEmit --skipLibCheck && vite build",
     "serve": "vite preview"
   },
   "dependencies": {

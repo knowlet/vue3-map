@@ -9,9 +9,13 @@ const {
   installVolar,
   intrinsicPath,
   isComplete,
+  privateName,
   publishedMode,
+  publishedPath,
   removeTree,
+  renameNoReplace,
   resolveUnzipper,
+  stagingPrefix,
 } = require('../scripts/prepare-vue-tsc.js');
 
 function assertPosixMode(file, mode) {
@@ -36,17 +40,24 @@ function archiveFor(label) {
 }
 
 function assertPublished(vueTscDir) {
-  const dest = path.join(vueTscDir, 'volar');
-  assert.equal(fs.lstatSync(dest).isSymbolicLink(), true);
-  const target = path.resolve(vueTscDir, fs.readlinkSync(dest));
-  assert.equal(path.dirname(target), path.resolve(vueTscDir));
-  assert.equal(path.basename(target).startsWith('.volar-'), true);
-  assert.equal(fs.statSync(target).isDirectory(), true);
-  const extras = fs.readdirSync(vueTscDir).filter((name) => {
-    return name.startsWith('.volar-') && path.resolve(vueTscDir, name) !== target;
-  });
-  assert.deepEqual(extras, []);
-  return target;
+  const dest = publishedPath(vueTscDir);
+  const stat = fs.lstatSync(dest);
+  assert.equal(path.basename(dest), privateName);
+  assert.equal(stat.isSymbolicLink(), false);
+  assert.equal(stat.isDirectory(), true);
+  assert.equal(fs.existsSync(path.join(vueTscDir, 'volar')), false);
+  assert.deepEqual(
+    fs.readdirSync(vueTscDir).filter((name) => name.startsWith(stagingPrefix)),
+    []
+  );
+  return dest;
+}
+
+function assertNoStaging(vueTscDir) {
+  assert.deepEqual(
+    fs.readdirSync(vueTscDir).filter((name) => name.startsWith(stagingPrefix)),
+    []
+  );
 }
 
 function codeError(code) {
@@ -190,15 +201,16 @@ test('a failed volar check deletes the temp directory and does not publish', asy
     () => installVolar({
       vueTscDir,
       expectedFiles: 2,
+      archive: archiveFor('kept'),
       extract(dir) {
         fs.writeFileSync(path.join(dir, 'partial'), 'x');
       },
     }),
-    /expected 2/
+    /does not match/
   );
-  assert.equal(fs.existsSync(path.join(vueTscDir, 'volar')), false);
+  assert.equal(fs.existsSync(publishedPath(vueTscDir)), false);
   assert.deepEqual(
-    fs.readdirSync(vueTscDir).filter((name) => name.startsWith('.volar-')),
+    fs.readdirSync(vueTscDir).filter((name) => name.startsWith(stagingPrefix)),
     []
   );
 });
@@ -222,17 +234,18 @@ test('removing a tree works where fs.rmSync is absent', (t) => {
 test('the published volar root keeps the package directory mode', async (t) => {
   const vueTscDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vue-tsc-mode-'));
   trackTemp(t, vueTscDir);
-  const stageProbe = fs.mkdtempSync(path.join(vueTscDir, '.volar-'));
+  const stageProbe = fs.mkdtempSync(path.join(vueTscDir, stagingPrefix));
   assertPosixMode(stageProbe, 0o700);
   fs.rmdirSync(stageProbe);
   await installVolar({
     vueTscDir,
     expectedFiles: 2,
+    archive: archiveFor('mode'),
     extract(dir) {
       writeComplete(dir, 'mode');
     },
   });
-  const dest = path.join(vueTscDir, 'volar');
+  const dest = publishedPath(vueTscDir);
   assert.equal(fs.readFileSync(path.join(dest, 'payload'), 'utf8'), 'mode');
   assertPosixMode(dest, publishedMode);
   assert.equal(publishedMode, 0o755);
@@ -242,7 +255,7 @@ test('the published volar root keeps the package directory mode', async (t) => {
 test('a read-only complete cache is used without chmod', async (t) => {
   const vueTscDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vue-tsc-ro-'));
   trackTemp(t, vueTscDir);
-  const dest = path.join(vueTscDir, 'volar');
+  const dest = publishedPath(vueTscDir);
   writeComplete(dest, 'cached');
   fs.writeFileSync(path.join(dest, '.extracted'), 'extracted\n');
   fs.chmodSync(dest, 0o555);
@@ -285,7 +298,7 @@ test('a read-only complete cache is used without chmod', async (t) => {
 test('an empty volar directory is reported and left in place', async (t) => {
   const vueTscDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vue-tsc-empty-'));
   trackTemp(t, vueTscDir);
-  const dest = path.join(vueTscDir, 'volar');
+  const dest = publishedPath(vueTscDir);
   fs.mkdirSync(dest);
   await assert.rejects(
     () => installVolar({
@@ -299,42 +312,66 @@ test('an empty volar directory is reported and left in place', async (t) => {
   );
   assert.deepEqual(fs.readdirSync(dest), []);
   assert.deepEqual(
-    fs.readdirSync(vueTscDir).filter((name) => name.startsWith('.volar-')),
+    fs.readdirSync(vueTscDir).filter((name) => name.startsWith(stagingPrefix)),
     []
   );
 });
 
-test('an empty volar created immediately before publish is not replaced', async (t) => {
+test('an empty directory created inside publish is not replaced', async (t) => {
   const vueTscDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vue-tsc-empty-race-'));
   trackTemp(t, vueTscDir);
-  const dest = path.join(vueTscDir, 'volar');
+  const dest = publishedPath(vueTscDir);
+  let ran = false;
   await assert.rejects(
     () => installVolar({
       vueTscDir,
       expectedFiles: 2,
+      archive: archiveFor('incoming'),
       extract(dir) {
         writeComplete(dir, 'incoming');
       },
-      beforePublish() {
-        fs.mkdirSync(dest);
+      renameSync(from, to) {
+        ran = true;
+        fs.mkdirSync(to);
+        renameNoReplace(from, to);
       },
     }),
     /incomplete/
   );
+  assert.equal(ran, true);
   const stat = fs.lstatSync(dest);
   assert.equal(stat.isSymbolicLink(), false);
   assert.equal(stat.isDirectory(), true);
   assert.deepEqual(fs.readdirSync(dest), []);
-  assert.deepEqual(
-    fs.readdirSync(vueTscDir).filter((name) => name.startsWith('.volar-')),
-    []
+  assertNoStaging(vueTscDir);
+});
+
+test('a first install rejects a right count with one wrong size', async (t) => {
+  const vueTscDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vue-tsc-size-'));
+  trackTemp(t, vueTscDir);
+  await assert.rejects(
+    () => installVolar({
+      vueTscDir,
+      expectedFiles: 2,
+      archive: archiveFor('right'),
+      extract(dir) {
+        writeComplete(dir, 'right');
+        const payload = path.join(dir, 'payload');
+        const bytes = fs.readFileSync(payload);
+        fs.writeFileSync(payload, bytes.subarray(0, bytes.length - 1));
+      },
+    }),
+    /does not match/
   );
+  assert.equal(fs.existsSync(publishedPath(vueTscDir)), false);
+  assert.equal(fs.existsSync(path.join(vueTscDir, 'volar')), false);
+  assertNoStaging(vueTscDir);
 });
 
 test('an incomplete volar directory is reported and left in place', async (t) => {
   const vueTscDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vue-tsc-partial-'));
   trackTemp(t, vueTscDir);
-  const dest = path.join(vueTscDir, 'volar');
+  const dest = publishedPath(vueTscDir);
   fs.mkdirSync(dest);
   fs.writeFileSync(path.join(dest, 'partial'), 'kept');
   await assert.rejects(
@@ -350,7 +387,7 @@ test('an incomplete volar directory is reported and left in place', async (t) =>
   assert.equal(fs.readFileSync(path.join(dest, 'partial'), 'utf8'), 'kept');
   assert.equal(isComplete(dest), false);
   assert.deepEqual(
-    fs.readdirSync(vueTscDir).filter((name) => name.startsWith('.volar-')),
+    fs.readdirSync(vueTscDir).filter((name) => name.startsWith(stagingPrefix)),
     []
   );
 });
@@ -363,11 +400,12 @@ test('a leftover lock file does not block publication', async (t) => {
   await installVolar({
     vueTscDir,
     expectedFiles: 2,
+    archive: archiveFor('published'),
     extract(dir) {
       writeComplete(dir, 'published');
     },
   });
-  const dest = path.join(vueTscDir, 'volar');
+  const dest = publishedPath(vueTscDir);
   assert.equal(fs.readFileSync(path.join(dest, 'payload'), 'utf8'), 'published');
   assert.equal(isComplete(dest), true);
   assert.equal(fs.readFileSync(lockFile, 'utf8'), '{"pid":1,"nonce":"old"}\n');
@@ -385,6 +423,7 @@ test('publication does not spawn a lock command', async (t) => {
     await installVolar({
       vueTscDir,
       expectedFiles: 2,
+      archive: archiveFor('nospawn'),
       extract(dir) {
         writeComplete(dir, 'nospawn');
       },
@@ -393,7 +432,7 @@ test('publication does not spawn a lock command', async (t) => {
     childProcess.spawn = original;
   }
   assert.equal(
-    fs.readFileSync(path.join(vueTscDir, 'volar', 'payload'), 'utf8'),
+    fs.readFileSync(path.join(publishedPath(vueTscDir), 'payload'), 'utf8'),
     'nospawn'
   );
 });
@@ -420,7 +459,7 @@ test('two installers publish one verified tree', { timeout: 10000 }, async (t) =
   const secondReady = waitForFile(path.join(signalDir, 'b-ready'), second);
   const secondExit = collectExit(second);
   await Promise.all([firstReady, secondReady]);
-  const dest = path.join(vueTscDir, 'volar');
+  const dest = publishedPath(vueTscDir);
   assert.equal(fs.existsSync(dest), false);
   fs.writeFileSync(path.join(signalDir, 'a-go'), '1');
   await waitForFile(path.join(signalDir, 'a-done'), first);
@@ -442,16 +481,16 @@ for (const code of ['EEXIST', 'ENOTEMPTY']) {
   test(code + ' during publish keeps an unmarked matching tree', async (t) => {
     const vueTscDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vue-tsc-' + code + '-'));
     trackTemp(t, vueTscDir);
-    const dest = path.join(vueTscDir, 'volar');
+    const dest = publishedPath(vueTscDir);
     await installVolar({
       vueTscDir,
       expectedFiles: 2,
       platform: 'linux',
       archive: archiveFor('winner'),
       extract(dir) {
-        writeComplete(dir, 'loser');
+        writeComplete(dir, 'xxxxxx');
       },
-      linkSync() {
+      renameSync() {
         writeComplete(dest, 'winner');
         throw codeError(code);
       },
@@ -460,7 +499,7 @@ for (const code of ['EEXIST', 'ENOTEMPTY']) {
     assert.equal(fs.readFileSync(path.join(dest, 'payload'), 'utf8'), 'winner');
     assert.equal(fs.existsSync(path.join(dest, '.extracted')), false);
     assert.deepEqual(
-      fs.readdirSync(vueTscDir).filter((name) => name.startsWith('.volar-')),
+      fs.readdirSync(vueTscDir).filter((name) => name.startsWith(stagingPrefix)),
       []
     );
   });
@@ -469,16 +508,16 @@ for (const code of ['EEXIST', 'ENOTEMPTY']) {
 test('windows EPERM after a complete publish keeps that tree', async (t) => {
   const vueTscDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vue-tsc-eperm-'));
   trackTemp(t, vueTscDir);
-  const dest = path.join(vueTscDir, 'volar');
+  const dest = publishedPath(vueTscDir);
   await installVolar({
     vueTscDir,
     expectedFiles: 2,
     platform: 'win32',
     extract(dir) {
-      writeComplete(dir, 'loser');
+      writeComplete(dir, 'xxxxxx');
     },
     archive: archiveFor('winner'),
-    linkSync() {
+    renameSync() {
       writeComplete(dest, 'winner');
       throw codeError('EPERM');
     },
@@ -486,7 +525,7 @@ test('windows EPERM after a complete publish keeps that tree', async (t) => {
   assert.equal(fs.readFileSync(path.join(dest, 'payload'), 'utf8'), 'winner');
   assert.equal(fs.existsSync(path.join(dest, '.extracted')), false);
   assert.deepEqual(
-    fs.readdirSync(vueTscDir).filter((name) => name.startsWith('.volar-')),
+    fs.readdirSync(vueTscDir).filter((name) => name.startsWith(stagingPrefix)),
     []
   );
 });
@@ -494,7 +533,7 @@ test('windows EPERM after a complete publish keeps that tree', async (t) => {
 test('posix EPERM is rethrown when a destination is present', async (t) => {
   const vueTscDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vue-tsc-eperm-posix-'));
   trackTemp(t, vueTscDir);
-  const dest = path.join(vueTscDir, 'volar');
+  const dest = publishedPath(vueTscDir);
   await assert.rejects(
     () => installVolar({
       vueTscDir,
@@ -502,9 +541,9 @@ test('posix EPERM is rethrown when a destination is present', async (t) => {
       platform: 'linux',
       archive: archiveFor('winner'),
       extract(dir) {
-        writeComplete(dir, 'loser');
+        writeComplete(dir, 'xxxxxx');
       },
-      linkSync() {
+      renameSync() {
         writeComplete(dest, 'winner');
         throw codeError('EPERM');
       },
@@ -516,16 +555,17 @@ test('posix EPERM is rethrown when a destination is present', async (t) => {
 test('windows EPERM with no destination is rethrown', async (t) => {
   const vueTscDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vue-tsc-eperm-miss-'));
   trackTemp(t, vueTscDir);
-  const dest = path.join(vueTscDir, 'volar');
+  const dest = publishedPath(vueTscDir);
   await assert.rejects(
     () => installVolar({
       vueTscDir,
       expectedFiles: 2,
       platform: 'win32',
+      archive: archiveFor('blocked'),
       extract(dir) {
         writeComplete(dir, 'blocked');
       },
-      linkSync() {
+      renameSync() {
         throw codeError('EPERM');
       },
     }),
@@ -546,7 +586,7 @@ test('an unmarked tree that matches the pinned archive is reused', async (t) => 
     expectedFiles: EXPECTED_FILES,
   });
   const target = assertPublished(vueTscDir);
-  const dest = path.join(vueTscDir, 'volar');
+  const dest = publishedPath(vueTscDir);
   const marker = path.join(dest, '.extracted');
   const intrinsic = intrinsicPath(dest);
   assert.equal(fs.readFileSync(marker, 'utf8'), 'extracted\n');
@@ -563,7 +603,7 @@ test('an unmarked tree that matches the pinned archive is reused', async (t) => 
   });
   assert.equal(fs.existsSync(marker), false);
   assert.equal(fs.statSync(intrinsic).mtimeMs, stamped);
-  assert.equal(path.resolve(vueTscDir, fs.readlinkSync(dest)), target);
+  assert.equal(dest, target);
   fs.appendFileSync(intrinsic, 'x');
   await assert.rejects(
     () => installVolar({
@@ -579,4 +619,76 @@ test('an unmarked tree that matches the pinned archive is reused', async (t) => 
   );
   assert.equal(fs.readFileSync(intrinsic, 'utf8').endsWith('x'), true);
   assert.equal(fs.existsSync(marker), false);
+});
+
+test('a second install after the package directory moves reuses the tree', async (t) => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'vue-tsc-move-'));
+  trackTemp(t, parent);
+  const vueTscDir = path.join(parent, 'pkg');
+  fs.mkdirSync(vueTscDir);
+  await installVolar({
+    vueTscDir,
+    expectedFiles: 2,
+    archive: archiveFor('moved'),
+    extract(dir) {
+      writeComplete(dir, 'moved');
+    },
+  });
+  const intrinsic = intrinsicPath(publishedPath(vueTscDir));
+  const stamped = fs.statSync(intrinsic).mtimeMs;
+  const moved = path.join(parent, 'pkg-moved');
+  fs.renameSync(vueTscDir, moved);
+  await installVolar({
+    vueTscDir: moved,
+    expectedFiles: 2,
+    archive: archiveFor('moved'),
+    extract() {
+      throw new Error('moved tree should be reused');
+    },
+  });
+  const dest = publishedPath(moved);
+  assert.equal(fs.statSync(intrinsicPath(dest)).mtimeMs, stamped);
+  assert.equal(fs.readFileSync(path.join(dest, 'payload'), 'utf8'), 'moved');
+  assert.equal(fs.existsSync(path.join(moved, 'volar')), false);
+  assertNoStaging(moved);
+});
+
+test('a dangling symlink at the private name is incomplete and is left in place', async (t) => {
+  const vueTscDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vue-tsc-dangling-'));
+  trackTemp(t, vueTscDir);
+  const dest = publishedPath(vueTscDir);
+  fs.symlinkSync('missing-target', dest);
+  await assert.rejects(
+    () => installVolar({
+      vueTscDir,
+      expectedFiles: 2,
+      archive: archiveFor('link'),
+      extract() {
+        throw new Error('a dangling symlink should not be replaced');
+      },
+    }),
+    /incomplete/
+  );
+  assert.equal(fs.readlinkSync(dest), 'missing-target');
+  assertNoStaging(vueTscDir);
+});
+
+test('a file at the private name is incomplete and is left in place', async (t) => {
+  const vueTscDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vue-tsc-file-'));
+  trackTemp(t, vueTscDir);
+  const dest = publishedPath(vueTscDir);
+  fs.writeFileSync(dest, 'not-a-tree');
+  await assert.rejects(
+    () => installVolar({
+      vueTscDir,
+      expectedFiles: 2,
+      archive: archiveFor('file'),
+      extract() {
+        throw new Error('a file should not be replaced');
+      },
+    }),
+    /incomplete/
+  );
+  assert.equal(fs.readFileSync(dest, 'utf8'), 'not-a-tree');
+  assertNoStaging(vueTscDir);
 });

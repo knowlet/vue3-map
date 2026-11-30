@@ -1,40 +1,46 @@
 #!/usr/bin/env node
 "use strict";
 
+const crypto = require("crypto");
+const { spawnSync } = require("child_process");
 const fs = require("fs");
+const os = require("os");
 const path = require("path");
 
-// vue-tsc 0.0.24 unpacks volar.vsix on the Extract stream's finish event.
-// finish means the zip parser has accepted the archive, not that fstream has
-// written every entry. On this vsix that event runs while get-intrinsic is
-// still queued, vue-tsc then loads the partial tree, and the process exits
-// on the missing module. Extract emits close only after each entry's writer
-// has closed.
+// vue-tsc 0.0.24 unpacks volar.vsix on the Extract stream's finish event,
+// which can run before fstream has written every entry. Stock vue-tsc.js
+// then requires its compiler, and proxy.js loads
+// ./volar/extension/... . The stock extractor and any link published at
+// that same volar name share one directory: the extractor can truncate a
+// file through the link after this installer has verified it.
 //
-// The directory named volar is only a symlink. Each installer fills its own
-// private directory, checks that directory against the pinned archive, and
-// then creates the symlink. symlink fails when the name already exists, so
-// an empty directory stock vue-tsc creates in that gap is left alone and is
-// never the directory this script wrote. mkdtemp is mode 0700. The private
-// directory is set to 0755 before the link. A later build that can already
-// read a matching tree does not change it and does not write into it.
+// The verified tree is therefore not published at volar. It lives in a
+// sibling directory, .vue-tsc-volar, which stock vue-tsc never writes.
+// scripts/vue-tsc.js loads the compiler and resolves proxy.js's ./volar
+// imports from that private directory. The stock bin is not used.
 //
-// One check decides whether a tree is usable: its file paths and sizes match
-// the archive. The .extracted marker is written only inside the private
-// directory before the link. It is not part of the check, and it is not
-// added to a tree that is already published. A read-only or unmarked tree
-// is compared to the archive on every build.
+// Publication is one same-volume rename onto .vue-tsc-volar that fails if
+// any entry already has that name (renameat2 RENAME_NOREPLACE, renamex_np
+// RENAME_EXCL, or MoveFileEx without MOVEFILE_REPLACE_EXISTING). The rename
+// source is a unique sibling directory. mkdtemp is mode 0700. The private
+// directory is mode 0755 before the rename. An existing tree is only read.
 //
-// EEXIST and ENOTEMPTY, and EPERM on Windows, mean the name may already be
-// present. The tree there is judged with the same check. EPERM with nothing
-// at the name is a real permission error.
+// One check is used for a fresh extraction and for a tree already present:
+// the file paths and uncompressed sizes match the pinned archive. The
+// .extracted marker is written in the staging directory only after that
+// check, and it is not part of the check.
 const vueTscDir = path.join(__dirname, "..", "node_modules", "vue-tsc");
-const volarDir = path.join(vueTscDir, "volar");
 const vsix = path.join(vueTscDir, "volar.vsix");
 const markerName = ".extracted";
+const privateName = ".vue-tsc-volar";
+const stagingPrefix = ".vue-tsc-volar-";
 const publishedMode = 0o755;
 // File count of volar.vsix shipped with vue-tsc 0.0.24, excluding directory entries.
 const EXPECTED_FILES = 3188;
+
+function publishedPath(root) {
+  return path.join(root, privateName);
+}
 
 function intrinsicPath(root) {
   return path.join(
@@ -54,7 +60,7 @@ function resolveUnzipper(dir) {
 }
 
 function removeTree(dir) {
-  if (!fs.existsSync(dir)) return;
+  if (!nameExists(dir)) return;
   if (typeof fs.rmSync === "function") {
     fs.rmSync(dir, { recursive: true, force: true });
     return;
@@ -68,16 +74,6 @@ function removeTree(dir) {
     removeTree(path.join(dir, name));
   }
   fs.rmdirSync(dir);
-}
-
-function countFiles(dir) {
-  let count = 0;
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) count += countFiles(full);
-    else count += 1;
-  }
-  return count;
 }
 
 function isComplete(dir) {
@@ -107,8 +103,79 @@ function nameExists(dir) {
 
 function isExistingName(error, platform) {
   if (error.code === "EEXIST" || error.code === "ENOTEMPTY") return true;
-  // A Windows publish into an existing directory can fail with EPERM.
+  // Windows MoveFileEx reports EPERM when the destination name is taken.
   return error.code === "EPERM" && platform === "win32";
+}
+
+function nodeIncludeDir() {
+  const root = path.resolve(path.dirname(process.execPath), "..");
+  const candidate = path.join(root, "include", "node");
+  if (fs.existsSync(path.join(candidate, "node_api.h"))) return candidate;
+  return null;
+}
+
+function loadRenameNoReplace() {
+  if (loadRenameNoReplace.fn) return loadRenameNoReplace.fn;
+  const sourcePath = path.join(__dirname, "rename-noreplace.c");
+  const source = fs.readFileSync(sourcePath);
+  const hash = crypto.createHash("sha256").update(source).digest("hex");
+  const id =
+    process.platform + "-" + process.arch + "-abi" + process.versions.modules;
+  const prebuild = path.join(__dirname, "prebuilds", id + ".node");
+  const stampPath = path.join(__dirname, "prebuilds", id + ".sha256");
+  if (fs.existsSync(prebuild) && fs.existsSync(stampPath)) {
+    if (fs.readFileSync(stampPath, "utf8").trim() === hash) {
+      loadRenameNoReplace.fn = require(prebuild).renameNoReplace;
+      return loadRenameNoReplace.fn;
+    }
+  }
+  const include = nodeIncludeDir();
+  if (!include) {
+    throw new Error("node headers are required to build the no-replace rename");
+  }
+  const cache = path.join(
+    os.tmpdir(),
+    "vue-tsc-rename-" + id + "-" + hash.slice(0, 16) + ".node"
+  );
+  if (!fs.existsSync(cache)) {
+    const partial = cache + "." + process.pid;
+    const args = [
+      "-shared",
+      "-fPIC",
+      "-I",
+      include,
+      "-DNODE_GYP_MODULE_NAME=rename_noreplace",
+      "-o",
+      partial,
+      sourcePath,
+    ];
+    if (process.platform === "darwin") {
+      args.splice(1, 0, "-undefined", "dynamic_lookup");
+    }
+    const result = spawnSync(process.env.CC || "cc", args, { encoding: "utf8" });
+    if (result.status !== 0) {
+      try {
+        fs.unlinkSync(partial);
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+      }
+      throw new Error(
+        "could not build the no-replace rename helper\n" +
+          (result.stderr || result.error || "")
+      );
+    }
+    try {
+      fs.renameSync(partial, cache);
+    } catch (error) {
+      if (error.code !== "EEXIST" && !fs.existsSync(cache)) throw error;
+    }
+  }
+  loadRenameNoReplace.fn = require(cache).renameNoReplace;
+  return loadRenameNoReplace.fn;
+}
+
+function renameNoReplace(from, to) {
+  loadRenameNoReplace()(from, to);
 }
 
 async function archiveFiles(vsixPath, unzipper) {
@@ -150,7 +217,7 @@ function filesOnDisk(dir) {
     if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
     throw error;
   }
-  if (!root.isDirectory() && !root.isSymbolicLink()) return null;
+  if (!root.isDirectory() || root.isSymbolicLink()) return null;
   const files = new Map();
   const stack = [""];
   while (stack.length) {
@@ -192,6 +259,10 @@ function treeMatches(dir, archive) {
   return Boolean(archive) && nameExists(dir) && matchesArchive(dir, archive);
 }
 
+function mismatchError() {
+  return new Error("extracted vue-tsc volar does not match the pinned archive");
+}
+
 function extractZip(vsixPath, dir, unzipper) {
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -211,58 +282,37 @@ function extractZip(vsixPath, dir, unzipper) {
   });
 }
 
-function placeTree(tree, destDir, linkSync) {
-  const target = path.basename(tree);
-  if (process.platform === "win32") linkSync(target, destDir, "junction");
-  else linkSync(target, destDir);
-}
-
-async function publish(tree, destDir, options, archive) {
-  fs.chmodSync(tree, publishedMode);
-  if (options && typeof options.beforePublish === "function") {
-    await options.beforePublish();
-  }
-  const linkSync = (options && options.linkSync) || fs.symlinkSync;
-  try {
-    placeTree(tree, destDir, linkSync);
-  } catch (error) {
-    if (!isExistingName(error, publishPlatform(options))) throw error;
-    // EPERM with nothing at dest is a real permission failure.
-    if (!nameExists(destDir)) throw error;
-    if (treeMatches(destDir, archive)) return false;
-    throw incompleteError(destDir);
-  }
-  return true;
-}
-
 async function installVolar(options) {
   const root = options.vueTscDir;
-  const destDir = path.join(root, "volar");
+  const destDir = publishedPath(root);
   const archive = await loadArchive(options);
   if (nameExists(destDir)) {
     if (treeMatches(destDir, archive)) return;
     throw incompleteError(destDir);
   }
-  const tree = fs.mkdtempSync(path.join(root, ".volar-"));
+  if (!archive) throw new Error("pinned volar archive is required");
+  const tree = fs.mkdtempSync(path.join(root, stagingPrefix));
   try {
     if (options.extract) await options.extract(tree);
     else await extractZip(options.vsix, tree, options.unzipper);
-    const files = countFiles(tree);
-    if (
-      !fs.existsSync(intrinsicPath(tree)) ||
-      files !== options.expectedFiles
-    ) {
-      throw new Error(
-        "vue-tsc volar extraction closed with " +
-          files +
-          " files; expected " +
-          options.expectedFiles +
-          " including get-intrinsic"
-      );
-    }
+    if (!treeMatches(tree, archive)) throw mismatchError();
     fs.writeFileSync(path.join(tree, markerName), "extracted\n");
-    const linked = await publish(tree, destDir, options, archive);
-    if (!linked) removeTree(tree);
+    fs.chmodSync(tree, publishedMode);
+    if (options && typeof options.beforePublish === "function") {
+      await options.beforePublish();
+    }
+    const rename = (options && options.renameSync) || renameNoReplace;
+    let published = false;
+    try {
+      rename(tree, destDir);
+      published = true;
+    } catch (error) {
+      if (!isExistingName(error, publishPlatform(options))) throw error;
+      // EPERM with no entry at dest is a real permission failure.
+      if (!nameExists(destDir)) throw error;
+      if (!treeMatches(destDir, archive)) throw incompleteError(destDir);
+    }
+    if (!published) removeTree(tree);
   } catch (error) {
     removeTree(tree);
     throw error;
@@ -290,7 +340,11 @@ module.exports = {
   installVolar,
   intrinsicPath,
   isComplete,
+  privateName,
   publishedMode,
+  publishedPath,
   removeTree,
+  renameNoReplace,
   resolveUnzipper,
+  stagingPrefix,
 };
