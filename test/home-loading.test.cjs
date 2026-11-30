@@ -352,6 +352,53 @@ function loadInSandbox(sandbox, file) {
   vm.runInNewContext(fs.readFileSync(file, 'utf8'), sandbox, { filename: file });
 }
 
+test('unmount cancels the chunk timer and keeps arguments on other timers', async () => {
+  const script = fs.readFileSync('src/components/Home.vue', 'utf8')
+    .match(/<script>([\s\S]*?)<\/script>/)[1]
+    .replace(/^import .*;\s*$/gm, '')
+    .replace('export default', 'module.exports =');
+  const events = [];
+  const context = {
+    module: { exports: {} },
+    console: { log() {}, error() {}, warn() {} },
+    icon: '',
+    iconShadow: '',
+    events,
+    setTimeout,
+    clearTimeout,
+    L: {
+      Marker: { prototype: { options: {} } },
+      icon() {},
+      map() {
+        return { setView() { return this; }, addLayer() {}, remove() { this.removed = true; } };
+      },
+      tileLayer: () => ({ addTo() {} }),
+      canvasFlowmapLayer() { return { addTo() { return this; }, on() {} }; },
+    },
+    axios: { get: () => new Promise(() => {}) },
+    ElMessage: { success() {}, error() {} },
+  };
+  vm.runInNewContext(
+    'MarkerClusterGroup = class { addLayers() {' +
+      'setTimeout((value) => { events.push(["other", value]); }, 0, "kept");' +
+      'setTimeout((value) => { events.push(["chunk", value]); }, 0, "layer");' +
+    '} };',
+    context
+  );
+  vm.runInNewContext(script, context, { filename: 'src/components/Home.vue' });
+  const component = context.module.exports;
+  const instance = { fullscreenLoading: false, $loadScript: () => new Promise(() => {}) };
+  component.mounted.call(instance);
+  instance.markers.addLayers([]);
+  component.beforeUnmount.call(instance);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await flush();
+  assert.equal(events.length, 1);
+  assert.equal(events[0][0], 'other');
+  assert.equal(events[0][1], 'kept');
+  assert.equal(instance.mapActive, false);
+});
+
 test('leaving the page during marker clustering does not throw on the next chunk', { timeout: 5000 }, async () => {
   const sandbox = {
     console,

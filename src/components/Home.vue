@@ -78,10 +78,12 @@ function timerHost() {
   return null;
 }
 
-// leaflet.markercluster 1.5.0 schedules each remaining chunk with setTimeout
-// and never clears that timer from clearLayers or onRemove. The callback then
-// reads getMinZoom on a map that removal has set to null. Record those timers
-// and drop them before map.remove().
+// leaflet.markercluster 1.5.0 schedules the rest of a chunkedLoading batch with
+// setTimeout and never clears that timer. The callback then reads getMinZoom
+// on a map that removal has set to null. The continuation is the last timer
+// scheduled in that turn. Record that one timer, forward its extra arguments,
+// and clear it before map.remove(). Timers scheduled earlier in the same turn
+// belong to listeners and are left alone.
 function trackChunkTimeouts(group) {
   if (!group) return group;
   if (typeof group.addLayers !== "function") {
@@ -97,29 +99,52 @@ function trackChunkTimeouts(group) {
   }
   const pending = new Set();
   let cancelled = false;
-  function trackedSetTimeout(fn, delay) {
+  function retain(id) {
+    if (id == null) return;
+    if (cancelled) {
+      clearTimer(id);
+      return;
+    }
+    pending.add(id);
+  }
+  function schedule(fn, args, delay) {
     const id = setTimer(function () {
-      pending.delete(id);
-      if (cancelled) return;
+      const tracked = pending.delete(id);
+      if (tracked && cancelled) return;
+      if (!tracked) {
+        fn.apply(undefined, args);
+        return;
+      }
       const previous = host.setTimeout;
-      host.setTimeout = trackedSetTimeout;
+      let latest = null;
+      host.setTimeout = function (next) {
+        const nextArgs = Array.prototype.slice.call(arguments, 2);
+        latest = schedule(next, nextArgs, arguments[1]);
+        return latest;
+      };
       try {
-        fn();
+        fn.apply(undefined, args);
       } finally {
         host.setTimeout = previous;
+        retain(latest);
       }
     }, delay);
-    pending.add(id);
     return id;
   }
   const originalAddLayers = group.addLayers;
   group.addLayers = function () {
     const previous = host.setTimeout;
-    host.setTimeout = trackedSetTimeout;
+    let latest = null;
+    host.setTimeout = function (fn) {
+      const args = Array.prototype.slice.call(arguments, 2);
+      latest = schedule(fn, args, arguments[1]);
+      return latest;
+    };
     try {
       return originalAddLayers.apply(this, arguments);
     } finally {
       host.setTimeout = previous;
+      retain(latest);
     }
   };
   group.cancelPendingChunks = function () {
