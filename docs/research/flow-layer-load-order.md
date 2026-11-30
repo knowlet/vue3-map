@@ -43,10 +43,14 @@ browser or call a backend or tile server.
 `npm run build` extracts vue-tsc 0.0.24's `volar.vsix` into a child of a
 private staging directory, waits for the Extract `close` event, and checks
 that all 3188 archive files and `get-intrinsic` are present. It then renames
-that child onto `volar` with one `rename`. If the rename finds a complete
-tree already there, the private copy is discarded and the build succeeds.
-If `volar` exists but is not a complete tree, the build reports that and
-leaves it in place. `close` fires only after
+that child onto `volar` with one `rename`. A tree vue-tsc already extracted,
+with no `.extracted` marker, is reused when its paths and sizes match the
+pinned archive, and the marker is added. If the rename finds a complete tree
+already there, the private copy is discarded and the build succeeds. An empty
+or partial `volar` found before publication is reported and left in place. On
+Windows, `EPERM` from that rename is a collision when the destination exists:
+a complete tree is kept, and an incomplete one is reported. `EPERM` with no
+destination is rethrown. `close` fires only after
 every entry is written; `finish`, which that package listens for, fires
 earlier. A failed check deletes the staging directory and does not publish
 it. The staged child is mode 0755 before it is published. `mkdtemp` is mode

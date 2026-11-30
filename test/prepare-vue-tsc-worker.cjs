@@ -55,7 +55,7 @@ async function main() {
     },
     async beforePublish() {
       fs.writeFileSync(path.join(signalDir, label + '-ready'), '1');
-      await waitForFile(path.join(signalDir, 'publish-go'));
+      await waitForFile(path.join(signalDir, label + '-go'));
     },
   });
   fs.writeFileSync(path.join(signalDir, label + '-done'), '1');

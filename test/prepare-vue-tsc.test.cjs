@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const {
+  EXPECTED_FILES,
   installVolar,
   intrinsicPath,
   isComplete,
@@ -242,6 +243,28 @@ test('a read-only complete cache is used without chmod', async (t) => {
   assertPosixMode(dest, 0o555);
 });
 
+test('an empty volar directory is reported and left in place', async (t) => {
+  const vueTscDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vue-tsc-empty-'));
+  trackTemp(t, vueTscDir);
+  const dest = path.join(vueTscDir, 'volar');
+  fs.mkdirSync(dest);
+  await assert.rejects(
+    () => installVolar({
+      vueTscDir,
+      expectedFiles: 2,
+      extract() {
+        throw new Error('empty volar should not be replaced');
+      },
+    }),
+    /incomplete/
+  );
+  assert.deepEqual(fs.readdirSync(dest), []);
+  assert.deepEqual(
+    fs.readdirSync(vueTscDir).filter((name) => name.startsWith('.volar-')),
+    []
+  );
+});
+
 test('an incomplete volar directory is reported and left in place', async (t) => {
   const vueTscDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vue-tsc-partial-'));
   trackTemp(t, vueTscDir);
@@ -325,26 +348,148 @@ test('two installers rename one verified tree', { timeout: 10000 }, async (t) =>
     return child;
   };
   const first = spawnLabel('a');
-  const second = spawnLabel('b');
+  const firstReady = waitForFile(path.join(signalDir, 'a-ready'), first);
   const firstExit = collectExit(first);
+  const second = spawnLabel('b');
+  const secondReady = waitForFile(path.join(signalDir, 'b-ready'), second);
   const secondExit = collectExit(second);
-  await waitForFile(path.join(signalDir, 'a-ready'), first);
-  await waitForFile(path.join(signalDir, 'b-ready'), second);
-  assert.equal(fs.existsSync(path.join(vueTscDir, 'volar')), false);
-  fs.writeFileSync(path.join(signalDir, 'publish-go'), '1');
+  await Promise.all([firstReady, secondReady]);
+  const dest = path.join(vueTscDir, 'volar');
+  assert.equal(fs.existsSync(dest), false);
+  fs.writeFileSync(path.join(signalDir, 'a-go'), '1');
+  await waitForFile(path.join(signalDir, 'a-done'), first);
+  assert.equal(fs.readFileSync(path.join(dest, 'payload'), 'utf8'), 'a');
+  fs.writeFileSync(path.join(signalDir, 'b-go'), '1');
   const firstResult = await firstExit;
   const secondResult = await secondExit;
   assert.equal(firstResult.code, 0, firstResult.err + firstResult.out);
   assert.equal(secondResult.code, 0, secondResult.err + secondResult.out);
   assert.equal(firstResult.err + secondResult.err, '');
-  const dest = path.join(vueTscDir, 'volar');
-  const payload = fs.readFileSync(path.join(dest, 'payload'), 'utf8');
-  assert.equal(payload === 'a' || payload === 'b', true);
-  assert.equal(fs.readFileSync(intrinsicPath(dest), 'utf8'), payload + '\n');
+  assert.equal(fs.readFileSync(path.join(dest, 'payload'), 'utf8'), 'a');
+  assert.equal(fs.readFileSync(intrinsicPath(dest), 'utf8'), 'a\n');
   assert.equal(isComplete(dest), true);
   assertPosixMode(dest, 0o755);
   assert.deepEqual(
     fs.readdirSync(vueTscDir).filter((name) => name.startsWith('.volar-')),
     []
   );
+});
+
+function eperm() {
+  const error = new Error('operation not permitted, rename');
+  error.code = 'EPERM';
+  return error;
+}
+
+test('windows EPERM after a complete publish keeps that tree', async (t) => {
+  const vueTscDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vue-tsc-eperm-'));
+  trackTemp(t, vueTscDir);
+  const dest = path.join(vueTscDir, 'volar');
+  await installVolar({
+    vueTscDir,
+    expectedFiles: 2,
+    platform: 'win32',
+    extract(dir) {
+      writeComplete(dir, 'loser');
+    },
+    renameSync() {
+      writeComplete(dest, 'winner');
+      fs.writeFileSync(path.join(dest, '.extracted'), 'extracted\n');
+      throw eperm();
+    },
+  });
+  assert.equal(fs.readFileSync(path.join(dest, 'payload'), 'utf8'), 'winner');
+  assert.equal(isComplete(dest), true);
+  assert.deepEqual(
+    fs.readdirSync(vueTscDir).filter((name) => name.startsWith('.volar-')),
+    []
+  );
+});
+
+test('posix EPERM is rethrown when a destination is present', async (t) => {
+  const vueTscDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vue-tsc-eperm-posix-'));
+  trackTemp(t, vueTscDir);
+  const dest = path.join(vueTscDir, 'volar');
+  await assert.rejects(
+    () => installVolar({
+      vueTscDir,
+      expectedFiles: 2,
+      extract(dir) {
+        writeComplete(dir, 'loser');
+      },
+      renameSync() {
+        writeComplete(dest, 'winner');
+        fs.writeFileSync(path.join(dest, '.extracted'), 'extracted\n');
+        throw eperm();
+      },
+    }),
+    (error) => error.code === 'EPERM'
+  );
+});
+
+test('windows EPERM with no destination is rethrown', async (t) => {
+  const vueTscDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vue-tsc-eperm-miss-'));
+  trackTemp(t, vueTscDir);
+  const dest = path.join(vueTscDir, 'volar');
+  await assert.rejects(
+    () => installVolar({
+      vueTscDir,
+      expectedFiles: 2,
+      platform: 'win32',
+      extract(dir) {
+        writeComplete(dir, 'blocked');
+      },
+      renameSync() {
+        throw eperm();
+      },
+    }),
+    (error) => error.code === 'EPERM'
+  );
+  assert.equal(fs.existsSync(dest), false);
+});
+
+test('an unmarked tree that matches the pinned archive is reused', async (t) => {
+  const realDir = path.join(__dirname, '..', 'node_modules', 'vue-tsc');
+  const vueTscDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vue-tsc-upgrade-'));
+  trackTemp(t, vueTscDir);
+  const unzipper = resolveUnzipper(realDir);
+  await installVolar({
+    vueTscDir,
+    vsix: path.join(realDir, 'volar.vsix'),
+    unzipper,
+    expectedFiles: EXPECTED_FILES,
+  });
+  const dest = path.join(vueTscDir, 'volar');
+  const marker = path.join(dest, '.extracted');
+  const intrinsic = intrinsicPath(dest);
+  fs.unlinkSync(marker);
+  const stamped = fs.statSync(intrinsic).mtimeMs;
+  await installVolar({
+    vueTscDir,
+    vsix: path.join(realDir, 'volar.vsix'),
+    unzipper,
+    expectedFiles: EXPECTED_FILES,
+    extract() {
+      throw new Error('unmarked complete tree should be reused');
+    },
+  });
+  assert.equal(fs.readFileSync(marker, 'utf8'), 'extracted\n');
+  assert.equal(fs.statSync(intrinsic).mtimeMs, stamped);
+  assert.equal(isComplete(dest), true);
+  fs.appendFileSync(intrinsic, 'x');
+  fs.unlinkSync(marker);
+  await assert.rejects(
+    () => installVolar({
+      vueTscDir,
+      vsix: path.join(realDir, 'volar.vsix'),
+      unzipper,
+      expectedFiles: EXPECTED_FILES,
+      extract() {
+        throw new Error('mismatched tree should not be extracted');
+      },
+    }),
+    /incomplete/
+  );
+  assert.equal(fs.readFileSync(intrinsic, 'utf8').endsWith('x'), true);
+  assert.equal(fs.existsSync(marker), false);
 });
