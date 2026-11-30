@@ -16,13 +16,17 @@ const path = require("path");
 // and the verified child is renamed into place under an exclusive lock held
 // with a lock file. A failed check deletes the staging directory. The
 // directory vue-tsc trusts is never the one being written. mkdtemp is mode
-// 0700; the published root is mode 0755, which is what the merge-base
-// extraction produced, so another user of a shared cache can traverse it.
+// 0700. The staged child is set to 0755 before it is published, which is
+// what the merge-base extraction produced. A later build that can already
+// read a complete tree leaves that tree's permissions alone.
 const vueTscDir = path.join(__dirname, "..", "node_modules", "vue-tsc");
 const volarDir = path.join(vueTscDir, "volar");
 const vsix = path.join(vueTscDir, "volar.vsix");
 const markerName = ".extracted";
 const publishedMode = 0o755;
+// Owner death does not change the lock file, so liveness cannot depend on
+// fs.watch or fs.watchFile. This is the recheck interval.
+const ownerPollMs = 50;
 // File count of volar.vsix shipped with vue-tsc 0.0.24, excluding directory entries.
 const EXPECTED_FILES = 3188;
 
@@ -77,11 +81,6 @@ function isComplete(dir) {
   );
 }
 
-function ensurePackageMode(dir) {
-  if ((fs.statSync(dir).mode & 0o777) === publishedMode) return;
-  fs.chmodSync(dir, publishedMode);
-}
-
 function pidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
@@ -93,71 +92,169 @@ function pidAlive(pid) {
 }
 
 function readLock(lockPath) {
+  let text;
   try {
-    return JSON.parse(fs.readFileSync(lockPath, "utf8"));
+    text = fs.readFileSync(lockPath, "utf8");
   } catch (error) {
     if (error.code === "ENOENT") return undefined;
+    throw error;
+  }
+  try {
+    const info = JSON.parse(text);
+    if (!info || typeof info !== "object") return null;
+    return info;
+  } catch (error) {
     return null;
   }
 }
 
-function stealIfStale(lockPath) {
-  const info = readLock(lockPath);
-  if (info === undefined) return true;
-  if (info && pidAlive(info.pid)) return false;
-  const staleName =
-    lockPath + ".stale-" + process.pid + "-" + crypto.randomBytes(4).toString("hex");
-  try {
-    fs.renameSync(lockPath, staleName);
-  } catch (error) {
-    if (error.code === "ENOENT") return true;
-    throw error;
-  }
-  fs.unlinkSync(staleName);
-  return true;
+function holderAlive(info) {
+  return !!(info && pidAlive(info.pid));
 }
 
-function waitForLock(lockPath) {
-  const seen = fs.existsSync(lockPath) ? fs.readFileSync(lockPath, "utf8") : null;
-  if (seen === null) return Promise.resolve();
-  const info = readLock(lockPath);
-  if (!info || !pidAlive(info.pid)) return Promise.resolve();
+function lockIdentity(info) {
+  if (!info) return null;
+  return String(info.pid) + ":" + String(info.nonce);
+}
 
+function unlinkIfPresent(file) {
+  try {
+    fs.unlinkSync(file);
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+}
+
+function waitForHolder(lockPath, onListening) {
   return new Promise((resolve, reject) => {
-    const dir = path.dirname(lockPath);
-    const base = path.basename(lockPath);
     let settled = false;
-    let dirWatcher;
+    let dirWatcher = null;
+    let timer = null;
+    const stop = () => {
+      if (timer) clearInterval(timer);
+      timer = null;
+      if (dirWatcher) dirWatcher.close();
+      dirWatcher = null;
+    };
     const finish = () => {
       if (settled) return;
       settled = true;
-      if (dirWatcher) dirWatcher.close();
-      fs.unwatchFile(lockPath);
+      stop();
       resolve();
     };
     const fail = (error) => {
       if (settled) return;
       settled = true;
-      if (dirWatcher) dirWatcher.close();
-      fs.unwatchFile(lockPath);
+      stop();
       reject(error);
     };
+    // One read. ENOENT means the holder already released the file.
+    const released = () => {
+      const info = readLock(lockPath);
+      return info === undefined || !holderAlive(info);
+    };
+    let open;
+    try {
+      open = released();
+    } catch (error) {
+      fail(error);
+      return;
+    }
+    if (open) {
+      finish();
+      return;
+    }
+    const dir = path.dirname(lockPath);
+    const base = path.basename(lockPath);
     try {
       dirWatcher = fs.watch(dir, (_event, filename) => {
         if (filename && String(filename) !== base) return;
-        finish();
+        try {
+          if (released()) finish();
+        } catch (error) {
+          fail(error);
+        }
       });
     } catch (error) {
       fail(error);
       return;
     }
     dirWatcher.on("error", fail);
-    fs.watchFile(lockPath, { persistent: true, interval: 200 }, () => {
-      const current = readLock(lockPath);
-      if (!current || !pidAlive(current.pid)) finish();
-    });
-    if (!fs.existsSync(lockPath)) finish();
+    // Stat watches do not run when the owner dies and the file is unchanged.
+    timer = setInterval(() => {
+      try {
+        if (released()) finish();
+      } catch (error) {
+        fail(error);
+      }
+    }, ownerPollMs);
+    if (typeof onListening === "function") onListening();
   });
+}
+
+async function withRecoveryLock(lockPath, fn) {
+  const recovery = lockPath + ".recover";
+  const payload = JSON.stringify({
+    pid: process.pid,
+    nonce: crypto.randomBytes(8).toString("hex"),
+  });
+  const claim =
+    recovery + ".claim-" + process.pid + "-" + crypto.randomBytes(4).toString("hex");
+  fs.writeFileSync(claim, payload);
+  try {
+    fs.linkSync(claim, recovery);
+  } catch (error) {
+    unlinkIfPresent(claim);
+    if (error.code !== "EEXIST") throw error;
+    const observed = readLock(recovery);
+    if (observed !== undefined && !holderAlive(observed)) {
+      const current = readLock(recovery);
+      if (
+        current !== undefined &&
+        lockIdentity(current) === lockIdentity(observed) &&
+        !holderAlive(current)
+      ) {
+        unlinkIfPresent(recovery);
+      }
+    } else if (holderAlive(observed)) {
+      await waitForHolder(recovery);
+    }
+    return false;
+  }
+  try {
+    unlinkIfPresent(claim);
+    return await fn();
+  } finally {
+    let current;
+    try {
+      current = fs.readFileSync(recovery, "utf8");
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+      current = undefined;
+    }
+    if (current === payload) unlinkIfPresent(recovery);
+  }
+}
+
+async function stealIfStale(lockPath, hooks) {
+  const observed = readLock(lockPath);
+  if (observed === undefined) return true;
+  if (holderAlive(observed)) return false;
+  if (hooks && typeof hooks.onStaleObserved === "function") {
+    await hooks.onStaleObserved(observed);
+  }
+  return withRecoveryLock(lockPath, () => {
+    const current = readLock(lockPath);
+    if (current === undefined) return true;
+    if (lockIdentity(current) !== lockIdentity(observed)) return false;
+    if (holderAlive(current)) return false;
+    unlinkIfPresent(lockPath);
+    return true;
+  });
+}
+
+function waitForLock(lockPath, onListening) {
+  return waitForHolder(lockPath, onListening);
 }
 
 async function acquireLock(lockPath, hooks) {
@@ -173,17 +270,18 @@ async function acquireLock(lockPath, hooks) {
     try {
       fs.linkSync(claim, lockPath);
     } catch (error) {
-      fs.unlinkSync(claim);
+      unlinkIfPresent(claim);
       if (error.code !== "EEXIST") throw error;
-      if (stealIfStale(lockPath)) continue;
-      if (!notedWait && hooks && typeof hooks.onLockWait === "function") {
-        notedWait = true;
-        hooks.onLockWait();
-      }
-      await waitForLock(lockPath);
+      if (await stealIfStale(lockPath, hooks)) continue;
+      await waitForLock(lockPath, () => {
+        if (!notedWait && hooks && typeof hooks.onLockWait === "function") {
+          notedWait = true;
+          hooks.onLockWait();
+        }
+      });
       continue;
     }
-    fs.unlinkSync(claim);
+    unlinkIfPresent(claim);
     return function release() {
       let current;
       try {
@@ -192,7 +290,7 @@ async function acquireLock(lockPath, hooks) {
         if (error.code === "ENOENT") return;
         throw error;
       }
-      if (current === payload) fs.unlinkSync(lockPath);
+      if (current === payload) unlinkIfPresent(lockPath);
     };
   }
 }
@@ -217,7 +315,7 @@ function extractZip(vsixPath, dir, unzipper) {
 }
 
 function publish(tempDir, destDir) {
-  ensurePackageMode(tempDir);
+  fs.chmodSync(tempDir, publishedMode);
   const backup =
     destDir + ".replaced-" + process.pid + "-" + crypto.randomBytes(4).toString("hex");
   if (fs.existsSync(destDir)) fs.renameSync(destDir, backup);
@@ -230,7 +328,6 @@ function publish(tempDir, destDir) {
     throw error;
   }
   if (fs.existsSync(backup)) removeTree(backup);
-  ensurePackageMode(destDir);
 }
 
 async function installVerifiedTree(tempDir, destDir, lockPath, options) {
@@ -240,7 +337,6 @@ async function installVerifiedTree(tempDir, destDir, lockPath, options) {
       await options.whileLocked();
     }
     if (isComplete(destDir)) {
-      ensurePackageMode(destDir);
       removeTree(tempDir);
       return;
     }
@@ -253,10 +349,7 @@ async function installVerifiedTree(tempDir, destDir, lockPath, options) {
 async function installVolar(options) {
   const root = options.vueTscDir;
   const destDir = path.join(root, "volar");
-  if (isComplete(destDir)) {
-    ensurePackageMode(destDir);
-    return;
-  }
+  if (isComplete(destDir)) return;
   // mkdtemp is private (0700). Publish a child created at the package mode
   // so that mode, not 0700, is what rename leaves on volar.
   const stage = fs.mkdtempSync(path.join(root, ".volar-"));
@@ -290,10 +383,7 @@ async function installVolar(options) {
 }
 
 async function main() {
-  if (isComplete(volarDir)) {
-    ensurePackageMode(volarDir);
-    return;
-  }
+  if (isComplete(volarDir)) return;
   await installVolar({
     vueTscDir,
     vsix,

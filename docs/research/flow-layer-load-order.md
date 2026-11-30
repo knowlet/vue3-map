@@ -41,10 +41,15 @@ browser or call a backend or tile server.
 `npm run build` extracts vue-tsc 0.0.24's `volar.vsix` into a child of a
 private staging directory, waits for the Extract `close` event, and checks
 that all 3188 archive files and `get-intrinsic` are present. It then renames
-that child into place under an exclusive lock file held in Node. `close`
-fires only after every entry is written; `finish`, which that package listens
-for, fires earlier. A failed check deletes the staging directory and does not
-publish it. The published root is mode 0755. `mkdtemp` is mode 0700, and that
-mode is not the published root. `unzipper` is resolved from the real path of
-vue-tsc's install, so a nested layout and a symlink to that install still
-resolve. The lockfile is unchanged. No deployment is performed.
+that child into place under an exclusive lock file held in Node. The waiter
+rechecks the owner's process on a timer, so a dead owner is noticed without
+the lock file changing. Removing a stale lock is serialized, and the lock is
+deleted only when it is still that stale owner. `close` fires only after
+every entry is written; `finish`, which that package listens for, fires
+earlier. A failed check deletes the staging directory and does not publish
+it. The staged child is mode 0755 before it is published. `mkdtemp` is mode
+0700, and that mode is not the published root. A complete tree that is
+already readable is used as it is, without a permission change. `unzipper`
+is resolved from the real path of vue-tsc's install, so a nested layout and
+a symlink to that install still resolve. The lockfile is unchanged. No
+deployment is performed.

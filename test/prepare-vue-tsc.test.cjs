@@ -14,6 +14,11 @@ const {
   resolveUnzipper,
 } = require('../scripts/prepare-vue-tsc.js');
 
+function assertPosixMode(file, mode) {
+  if (process.platform === 'win32') return;
+  assert.equal(fs.statSync(file).mode & 0o777, mode);
+}
+
 function writeComplete(dir, label) {
   fs.mkdirSync(path.dirname(intrinsicPath(dir)), { recursive: true });
   fs.writeFileSync(intrinsicPath(dir), label + '\n');
@@ -100,7 +105,7 @@ test('removing a tree works where fs.rmSync is absent', () => {
 test('the published volar root keeps the package directory mode', async () => {
   const vueTscDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vue-tsc-mode-'));
   const stageProbe = fs.mkdtempSync(path.join(vueTscDir, '.volar-'));
-  assert.equal(fs.statSync(stageProbe).mode & 0o777, 0o700);
+  assertPosixMode(stageProbe, 0o700);
   fs.rmdirSync(stageProbe);
   await installVolar({
     vueTscDir,
@@ -110,12 +115,43 @@ test('the published volar root keeps the package directory mode', async () => {
     },
   });
   const dest = path.join(vueTscDir, 'volar');
-  assert.equal(fs.statSync(dest).mode & 0o777, publishedMode);
+  assert.equal(fs.readFileSync(path.join(dest, 'payload'), 'utf8'), 'mode');
+  assertPosixMode(dest, publishedMode);
   assert.equal(publishedMode, 0o755);
   assert.deepEqual(
     fs.readdirSync(vueTscDir).filter((name) => name.startsWith('.volar-')),
     []
   );
+});
+
+test('a read-only complete cache is used without chmod', async () => {
+  const vueTscDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vue-tsc-ro-'));
+  const dest = path.join(vueTscDir, 'volar');
+  writeComplete(dest, 'cached');
+  fs.writeFileSync(path.join(dest, '.extracted'), 'extracted\n');
+  fs.chmodSync(dest, 0o555);
+  const original = fs.chmodSync;
+  fs.chmodSync = function chmodSync() {
+    const error = new Error('read-only file system');
+    error.code = 'EROFS';
+    throw error;
+  };
+  let promise;
+  try {
+    promise = installVolar({
+      vueTscDir,
+      expectedFiles: 2,
+      extract() {
+        throw new Error('complete cache should not be extracted again');
+      },
+    });
+  } finally {
+    fs.chmodSync = original;
+  }
+  await promise;
+  assert.equal(fs.readFileSync(path.join(dest, 'payload'), 'utf8'), 'cached');
+  assert.equal(isComplete(dest), true);
+  assertPosixMode(dest, 0o555);
 });
 
 test('a lock left by a dead process does not block publication', async () => {
@@ -197,6 +233,53 @@ function waitForFile(file, child) {
   });
 }
 
+function waitForEither(files, children) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let watcher;
+    const names = new Set(files.map((file) => path.basename(file)));
+    const found = () => files.find((file) => fs.existsSync(file));
+    const finish = (value, error) => {
+      if (settled) return;
+      settled = true;
+      if (watcher) watcher.close();
+      for (const child of children) child.removeListener('exit', onExit);
+      if (error) reject(error);
+      else resolve(value);
+    };
+    const onExit = (code) => {
+      const hit = found();
+      if (hit) finish(hit);
+      else {
+        finish(
+          null,
+          new Error(
+            'exited ' + code + ' before ' +
+              files.map((file) => path.basename(file)).join(' or ')
+          )
+        );
+      }
+    };
+    for (const child of children) child.on('exit', onExit);
+    const arm = () => {
+      const hit = found();
+      if (hit) {
+        finish(hit);
+        return;
+      }
+      watcher = fs.watch(path.dirname(files[0]), (_event, name) => {
+        if (name && !names.has(String(name))) return;
+        const next = found();
+        if (next) finish(next);
+      });
+      watcher.on('error', (error) => finish(null, error));
+      const again = found();
+      if (again) finish(again);
+    };
+    arm();
+  });
+}
+
 function collectExit(child) {
   const out = [];
   const err = [];
@@ -239,11 +322,106 @@ test('two processes publish one tree and the first tree survives', { timeout: 10
   assert.equal(isComplete(dest), true);
   assert.equal(fs.readFileSync(path.join(dest, 'payload'), 'utf8'), 'first');
   assert.equal(fs.readFileSync(intrinsicPath(dest), 'utf8'), 'first\n');
-  assert.equal(fs.statSync(dest).mode & 0o777, 0o755);
+  assertPosixMode(dest, 0o755);
   const names = fs.readdirSync(vueTscDir);
   assert.equal(names.includes('.volar.lock'), false);
   assert.deepEqual(
-    names.filter((name) => name.startsWith('.volar-') || name.includes('.claim-')),
+    names.filter((name) => name.startsWith('.volar-') || name.includes('.claim-') || name.includes('.recover')),
     []
   );
+});
+
+test('a waiter publishes after the lock owner is killed', { timeout: 10000 }, async () => {
+  const vueTscDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vue-tsc-kill-'));
+  const signalDir = path.join(vueTscDir, 'signals');
+  fs.mkdirSync(signalDir);
+  const worker = path.join(__dirname, 'prepare-vue-tsc-worker.cjs');
+  const spawnRole = (role) => spawn(
+    process.execPath,
+    [worker, role, vueTscDir, signalDir],
+    { cwd: path.join(__dirname, '..') }
+  );
+  const owner = spawnRole('owner');
+  const ownerExit = collectExit(owner);
+  let waiter;
+  let waiterExit;
+  try {
+    await waitForFile(path.join(signalDir, 'owner-holding'), owner);
+    waiter = spawnRole('waiter');
+    waiterExit = collectExit(waiter);
+    await waitForFile(path.join(signalDir, 'waiter-listening'), waiter);
+    assert.equal(fs.existsSync(path.join(vueTscDir, 'volar')), false);
+    owner.kill('SIGKILL');
+    const killed = await ownerExit;
+    assert.notEqual(killed.code, 0);
+    const result = await waiterExit;
+    assert.equal(result.code, 0, result.err + result.out);
+  } finally {
+    if (owner.exitCode === null) owner.kill('SIGKILL');
+    if (waiter && waiter.exitCode === null) waiter.kill('SIGKILL');
+  }
+  const dest = path.join(vueTscDir, 'volar');
+  assert.equal(fs.readFileSync(path.join(dest, 'payload'), 'utf8'), 'waiter');
+  assert.equal(fs.readFileSync(intrinsicPath(dest), 'utf8'), 'waiter\n');
+  assert.equal(fs.existsSync(path.join(vueTscDir, '.volar.lock')), false);
+});
+
+test('two installers recover one stale lock without removing a live one', { timeout: 10000 }, async () => {
+  const exited = spawn(process.execPath, ['-e', 'process.exit(0)']);
+  const [code] = await once(exited, 'exit');
+  assert.equal(code, 0);
+  const vueTscDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vue-tsc-stale-race-'));
+  const signalDir = path.join(vueTscDir, 'signals');
+  fs.mkdirSync(signalDir);
+  fs.writeFileSync(
+    path.join(vueTscDir, '.volar.lock'),
+    JSON.stringify({ pid: exited.pid, nonce: 'stale' })
+  );
+  const worker = path.join(__dirname, 'prepare-vue-tsc-worker.cjs');
+  const spawnLabel = (label) => spawn(
+    process.execPath,
+    [worker, 'stale', vueTscDir, signalDir, label],
+    { cwd: path.join(__dirname, '..') }
+  );
+  const first = spawnLabel('a');
+  const second = spawnLabel('b');
+  const firstExit = collectExit(first);
+  const secondExit = collectExit(second);
+  try {
+    await waitForFile(path.join(signalDir, 'a-saw-stale'), first);
+    await waitForFile(path.join(signalDir, 'b-saw-stale'), second);
+    assert.equal(fs.existsSync(path.join(vueTscDir, 'volar')), false);
+    // Both have read the same stale owner. Let the first replace it, and
+    // only then let the second recover, while that new lock is still held.
+    fs.writeFileSync(path.join(signalDir, 'a-go'), '1');
+    await waitForFile(path.join(signalDir, 'a-holding'), first);
+    const liveLock = fs.readFileSync(path.join(vueTscDir, '.volar.lock'), 'utf8');
+    fs.writeFileSync(path.join(signalDir, 'b-go'), '1');
+    const seen = await waitForEither(
+      [
+        path.join(signalDir, 'b-waiting'),
+        path.join(signalDir, 'b-holding'),
+      ],
+      [second]
+    );
+    assert.equal(path.basename(seen), 'b-waiting');
+    assert.equal(fs.readFileSync(path.join(vueTscDir, '.volar.lock'), 'utf8'), liveLock);
+    assert.equal(fs.existsSync(path.join(vueTscDir, 'volar')), false);
+    fs.writeFileSync(path.join(signalDir, 'a-release'), '1');
+    fs.writeFileSync(path.join(signalDir, 'b-release'), '1');
+    const firstResult = await firstExit;
+    const secondResult = await secondExit;
+    assert.equal(firstResult.code, 0, firstResult.err + firstResult.out);
+    assert.equal(secondResult.code, 0, secondResult.err + secondResult.out);
+    assert.equal((firstResult.err + secondResult.err).includes('ENOTEMPTY'), false);
+  } finally {
+    if (first.exitCode === null) first.kill('SIGKILL');
+    if (second.exitCode === null) second.kill('SIGKILL');
+  }
+  const dest = path.join(vueTscDir, 'volar');
+  assert.equal(fs.readFileSync(path.join(dest, 'payload'), 'utf8'), 'a');
+  assert.equal(fs.readFileSync(intrinsicPath(dest), 'utf8'), 'a\n');
+  assert.equal(isComplete(dest), true);
+  assert.equal(fs.existsSync(path.join(vueTscDir, '.volar.lock')), false);
+  assert.equal(fs.existsSync(path.join(vueTscDir, '.volar.lock.recover')), false);
 });
