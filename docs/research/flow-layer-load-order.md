@@ -41,14 +41,17 @@ event and calls the installed `ElMessage.error`. Another removes the script
 through vue-plugin-load-script 2.0.1 and mounts again. They do not start a
 browser or call a backend or tile server.
 
-`npm run build` runs `scripts/vue-tsc.js`. That script extracts vue-tsc
-0.0.24's `volar.vsix` into a new directory under `node_modules/vue-tsc`,
-named `.vue-tsc-volar-` plus random characters. `mkdtemp` creates it mode
-0700. It is not the `volar` path stock vue-tsc writes. The script does not
-create, replace, or delete a `volar` entry. It loads `typescript/lib/tsc.js`
-and resolves `./volar` requires made by `proxy.js` from that directory, so
-the stock `vue-tsc.js` extractor never runs. The directory is removed when
-the compiler process exits.
+`npm run build` runs `scripts/vue-tsc.js`. That script reads vue-tsc
+0.0.24's `volar.vsix` from the installed package and extracts it into a new
+directory under `os.tmpdir()`, named `vue-tsc-volar-` plus random
+characters. `mkdtemp` creates it mode 0700. It is not the `volar` path
+stock vue-tsc writes, and nothing is written into `node_modules/vue-tsc`.
+The script loads `typescript/lib/tsc.js` and resolves `./volar` requires
+made by `proxy.js` from that directory, so the stock `vue-tsc.js` extractor
+never runs. Removal is armed as soon as the directory exists, before
+extraction. The directory is removed when the process exits. On `SIGINT` or
+`SIGTERM` it is removed and the same signal is raised again, so the build
+ends as cancelled.
 
 Extraction waits for the Extract `close` event. `close` fires only after
 every entry is written; `finish`, which stock vue-tsc listens for, fires
@@ -60,8 +63,7 @@ nested layout and a symlink to that install still resolve. The lockfile is
 unchanged. No deployment is performed.
 
 Limits. The comparison is paths and sizes, not file hashes. Each build
-extracts the archive again. A crash after the temporary directory is
-created and before the process exits can leave that `.vue-tsc-volar-*`
-directory behind. A later build does not remove it, because another build
-may still be extracting one. The script does not remove a stock `volar`
-left by an older build or by running the stock bin.
+extracts the archive again. `SIGKILL` or a crash can leave one
+`vue-tsc-volar-*` directory in the system temp directory. The script does
+not remove a stock `volar` left by an older build or by running the stock
+bin.

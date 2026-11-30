@@ -7,7 +7,7 @@ const path = require("path");
 const {
   EXPECTED_FILES,
   installVolar,
-  removeOnExit,
+  releaseTree,
   resolveUnzipper,
 } = require("./prepare-vue-tsc.js");
 
@@ -20,9 +20,8 @@ async function main() {
     unzipper: resolveUnzipper(vueTscDir),
     expectedFiles: EXPECTED_FILES,
   });
-  // tsc calls process.exit, which skips the finally below. The exit hook
-  // removes the tree in that case. The finally covers a throw.
-  const release = removeOnExit(privateRoot);
+  // installVolar arms removal before extraction. tsc calls process.exit,
+  // which skips the finally below. The exit hook covers that path.
   try {
     const proxyFile = path.join(vueTscDir, "proxy.js");
     const proxyReal = fs.realpathSync(proxyFile);
@@ -42,7 +41,7 @@ async function main() {
     // the compiler directly so that extractor never runs.
     require(path.join(vueTscDir, "typescript", "lib", "tsc.js"));
   } finally {
-    release();
+    releaseTree(privateRoot);
   }
 }
 

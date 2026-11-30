@@ -1,6 +1,7 @@
 "use strict";
 
 const fs = require("fs");
+const os = require("os");
 const path = require("path");
 
 // vue-tsc 0.0.24 unpacks volar.vsix on the Extract stream's finish event,
@@ -9,13 +10,15 @@ const path = require("path");
 // The stock extractor writes the directory named volar. Publishing a
 // verified tree at that same name lets the extractor write through into it.
 //
-// This installer does not publish. It extracts into a new mkdtemp directory
-// under the vue-tsc package, checks that directory against the pinned
-// archive, and returns it. scripts/vue-tsc.js loads the compiler from that
-// directory for this process and removes it when the process exits. The
-// next build extracts again. There is no shared directory, so there is no
-// rename, lock, symlink, or cross-build publication.
-const stagingPrefix = ".vue-tsc-volar-";
+// This installer does not publish. It extracts into a new 0700 directory
+// under os.tmpdir(), checks that directory against the pinned archive, and
+// returns it. The vue-tsc package is only read. scripts/vue-tsc.js loads
+// the compiler from the temporary directory for this process. The directory
+// is removed when the process exits, and on SIGINT or SIGTERM. The next
+// build extracts again. There is no shared directory.
+const stagingPrefix = "vue-tsc-volar-";
+const liveTrees = new Set();
+let hooksReady = false;
 // File count of volar.vsix shipped with vue-tsc 0.0.24, excluding directory entries.
 const EXPECTED_FILES = 3188;
 
@@ -63,10 +66,29 @@ function removeTree(dir) {
   fs.rmdirSync(dir);
 }
 
-function removeOnExit(dir) {
-  const cleanup = () => removeTree(dir);
-  process.on("exit", cleanup);
-  return cleanup;
+function releaseTree(dir) {
+  liveTrees.delete(dir);
+  removeTree(dir);
+}
+
+function releaseLiveTrees() {
+  for (const dir of Array.from(liveTrees)) releaseTree(dir);
+}
+
+function armTreeHooks() {
+  if (hooksReady) return;
+  hooksReady = true;
+  process.on("exit", releaseLiveTrees);
+  for (const signal of ["SIGINT", "SIGTERM"]) {
+    process.once(signal, () => {
+      try {
+        releaseLiveTrees();
+      } catch (error) {
+        console.error(error);
+      }
+      process.kill(process.pid, signal);
+    });
+  }
 }
 
 async function archiveFiles(vsixPath, unzipper) {
@@ -167,7 +189,9 @@ function extractZip(vsixPath, dir, unzipper) {
 async function installVolar(options) {
   const archive = await loadArchive(options);
   if (!archive) throw new Error("pinned volar archive is required");
-  const tree = fs.mkdtempSync(path.join(options.vueTscDir, stagingPrefix));
+  const tree = fs.mkdtempSync(path.join(os.tmpdir(), stagingPrefix));
+  armTreeHooks();
+  liveTrees.add(tree);
   try {
     if (options.extract) await options.extract(tree);
     else await extractZip(options.vsix, tree, options.unzipper);
@@ -176,7 +200,7 @@ async function installVolar(options) {
     }
     return tree;
   } catch (error) {
-    removeTree(tree);
+    releaseTree(tree);
     throw error;
   }
 }
@@ -185,7 +209,7 @@ module.exports = {
   EXPECTED_FILES,
   installVolar,
   intrinsicPath,
-  removeOnExit,
+  releaseTree,
   removeTree,
   resolveUnzipper,
   stagingPrefix,

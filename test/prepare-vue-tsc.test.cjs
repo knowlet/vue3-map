@@ -8,7 +8,7 @@ const {
   EXPECTED_FILES,
   installVolar,
   intrinsicPath,
-  removeOnExit,
+  releaseTree,
   removeTree,
   resolveUnzipper,
   stagingPrefix,
@@ -39,6 +39,12 @@ function archiveFor(label) {
 
 function stagingNames(vueTscDir) {
   return fs.readdirSync(vueTscDir).filter((name) => name.startsWith(stagingPrefix));
+}
+
+function assertTempTree(tree) {
+  assert.equal(fs.realpathSync(path.dirname(tree)), fs.realpathSync(os.tmpdir()));
+  assert.equal(path.basename(tree).startsWith(stagingPrefix), true);
+  assert.equal(fs.lstatSync(tree).isSymbolicLink(), false);
 }
 
 function makeRemovable(dir) {
@@ -80,9 +86,10 @@ function collectExit(child) {
   child.stdout.on('data', (chunk) => out.push(chunk));
   child.stderr.on('data', (chunk) => err.push(chunk));
   return new Promise((resolve) => {
-    child.once('exit', (code) => {
+    child.once('exit', (code, signal) => {
       resolve({
         code,
+        signal,
         out: Buffer.concat(out).toString(),
         err: Buffer.concat(err).toString(),
       });
@@ -135,22 +142,58 @@ test('unzipper resolves beside the real package when vue-tsc is a symlink', (t) 
   );
 });
 
+function waitForFile(file, child) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let watcher;
+    const finish = (error) => {
+      if (settled) return;
+      settled = true;
+      if (watcher) watcher.close();
+      child.removeListener('exit', onExit);
+      if (error) reject(error);
+      else resolve();
+    };
+    const onExit = (code, signal) => {
+      finish(new Error('exited ' + (signal || code) + ' before ' + path.basename(file)));
+    };
+    child.on('exit', onExit);
+    if (fs.existsSync(file)) {
+      finish();
+      return;
+    }
+    const dir = path.dirname(file);
+    const base = path.basename(file);
+    watcher = fs.watch(dir, (_event, name) => {
+      if (name && String(name) !== base) return;
+      if (fs.existsSync(file)) finish();
+    });
+    watcher.on('error', finish);
+    if (fs.existsSync(file)) finish();
+  });
+}
+
 test('a failed volar check deletes the temp directory', async (t) => {
   const vueTscDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vue-tsc-fail-'));
   trackTemp(t, vueTscDir);
+  let extracted = null;
   await assert.rejects(
     () => installVolar({
       vueTscDir,
       expectedFiles: 2,
       archive: archiveFor('kept'),
       extract(dir) {
+        extracted = dir;
         fs.writeFileSync(path.join(dir, 'partial'), 'x');
       },
     }),
     /does not match/
   );
+  assert.equal(path.basename(extracted).startsWith(stagingPrefix), true);
+  assert.equal(fs.realpathSync(path.dirname(extracted)), fs.realpathSync(os.tmpdir()));
+  assert.equal(fs.existsSync(extracted), false);
   assert.equal(fs.existsSync(path.join(vueTscDir, 'volar')), false);
-  assert.deepEqual(stagingNames(vueTscDir), []);
+  assert.deepEqual(fs.readdirSync(vueTscDir), []);
 });
 
 test('removing a tree works where fs.rmSync is absent', (t) => {
@@ -183,12 +226,11 @@ test('a verified extract stays private to that call', async (t) => {
     },
   });
   assert.equal(extracts, 1);
-  assert.equal(path.dirname(first), vueTscDir);
-  assert.equal(path.basename(first).startsWith(stagingPrefix), true);
-  assert.equal(fs.lstatSync(first).isSymbolicLink(), false);
+  assertTempTree(first);
   assert.equal(fs.readFileSync(path.join(first, 'payload'), 'utf8'), 'once');
   assertPosixMode(first, 0o700);
   assert.equal(fs.existsSync(path.join(vueTscDir, 'volar')), false);
+  assert.deepEqual(fs.readdirSync(vueTscDir), []);
   const second = await installVolar({
     vueTscDir,
     expectedFiles: 2,
@@ -201,20 +243,22 @@ test('a verified extract stays private to that call', async (t) => {
   assert.equal(extracts, 2);
   assert.notEqual(second, first);
   assert.equal(fs.readFileSync(path.join(first, 'payload'), 'utf8'), 'once');
-  removeTree(first);
-  removeTree(second);
+  releaseTree(first);
+  releaseTree(second);
   assert.deepEqual(stagingNames(vueTscDir), []);
 });
 
 test('a first install rejects a right count with one wrong size', async (t) => {
   const vueTscDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vue-tsc-size-'));
   trackTemp(t, vueTscDir);
+  let extracted = null;
   await assert.rejects(
     () => installVolar({
       vueTscDir,
       expectedFiles: 2,
       archive: archiveFor('right'),
       extract(dir) {
+        extracted = dir;
         writeComplete(dir, 'right');
         const payload = path.join(dir, 'payload');
         const bytes = fs.readFileSync(payload);
@@ -223,8 +267,10 @@ test('a first install rejects a right count with one wrong size', async (t) => {
     }),
     /does not match/
   );
+  assert.equal(fs.existsSync(extracted), false);
+  assert.equal(fs.realpathSync(path.dirname(extracted)), fs.realpathSync(os.tmpdir()));
   assert.equal(fs.existsSync(path.join(vueTscDir, 'volar')), false);
-  assert.deepEqual(stagingNames(vueTscDir), []);
+  assert.deepEqual(fs.readdirSync(vueTscDir), []);
 });
 
 test('installation does not spawn a command', async (t) => {
@@ -259,7 +305,8 @@ test('installation does not spawn a command', async (t) => {
       },
     });
     assert.equal(fs.readFileSync(path.join(tree, 'payload'), 'utf8'), 'nospawn');
-    removeTree(tree);
+    assertTempTree(tree);
+    releaseTree(tree);
   } finally {
     childProcess.spawn = originalSpawn;
     childProcess.spawnSync = originalSpawnSync;
@@ -281,10 +328,12 @@ test('two installs keep separate trees', async (t) => {
   assert.notEqual(first, second);
   assert.equal(fs.readFileSync(path.join(first, 'payload'), 'utf8'), 'a');
   assert.equal(fs.readFileSync(path.join(second, 'payload'), 'utf8'), 'b');
+  assertTempTree(first);
+  assertTempTree(second);
   assert.equal(fs.existsSync(path.join(vueTscDir, 'volar')), false);
-  assert.deepEqual(stagingNames(vueTscDir).length, 2);
-  removeTree(first);
-  removeTree(second);
+  assert.deepEqual(fs.readdirSync(vueTscDir), []);
+  releaseTree(first);
+  releaseTree(second);
 });
 
 test('the pinned archive extracts to a private directory', async (t) => {
@@ -298,10 +347,10 @@ test('the pinned archive extracts to a private directory', async (t) => {
     expectedFiles: EXPECTED_FILES,
   });
   assert.equal(fs.existsSync(intrinsicPath(tree)), true);
+  assertTempTree(tree);
   assert.equal(fs.existsSync(path.join(vueTscDir, 'volar')), false);
-  assert.equal(path.basename(tree).startsWith(stagingPrefix), true);
-  removeTree(tree);
-  assert.deepEqual(stagingNames(vueTscDir), []);
+  assert.deepEqual(fs.readdirSync(vueTscDir), []);
+  releaseTree(tree);
 });
 
 test('the private tree is removed when the process exits', async (t) => {
@@ -311,7 +360,7 @@ test('the private tree is removed when the process exits', async (t) => {
   const child = spawn(process.execPath, ['-e', `
     const fs = require('fs');
     const path = require('path');
-    const { installVolar, intrinsicPath, removeOnExit } = require(process.env.PREPARE);
+    const { installVolar, intrinsicPath } = require(process.env.PREPARE);
     installVolar({
       vueTscDir: process.env.VUE_TSC_DIR,
       expectedFiles: 2,
@@ -325,7 +374,6 @@ test('the private tree is removed when the process exits', async (t) => {
         fs.writeFileSync(path.join(dir, 'payload'), 'a');
       },
     }).then((tree) => {
-      removeOnExit(tree);
       fs.writeFileSync(process.env.TREE_MARKER, tree);
       process.exit(0);
     }).catch((error) => {
@@ -345,6 +393,73 @@ test('the private tree is removed when the process exits', async (t) => {
   assert.equal(result.code, 0, result.err + result.out);
   const tree = fs.readFileSync(marker, 'utf8');
   assert.equal(fs.existsSync(tree), false);
-  assert.deepEqual(stagingNames(vueTscDir), []);
-  assert.equal(typeof removeOnExit, 'function');
+  assert.deepEqual(fs.readdirSync(vueTscDir), ['tree-path']);
+});
+
+test('a read-only package directory extracts into the system temp directory', async (t) => {
+  const vueTscDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vue-tsc-ro-pkg-'));
+  trackTemp(t, vueTscDir);
+  fs.chmodSync(vueTscDir, 0o555);
+  try {
+    const tree = await installVolar({
+      vueTscDir,
+      expectedFiles: 2,
+      archive: archiveFor('readonly'),
+      extract(dir) {
+        writeComplete(dir, 'readonly');
+      },
+    });
+    assertTempTree(tree);
+    assert.equal(fs.readFileSync(path.join(tree, 'payload'), 'utf8'), 'readonly');
+    assert.deepEqual(fs.readdirSync(vueTscDir), []);
+    releaseTree(tree);
+  } finally {
+    fs.chmodSync(vueTscDir, 0o755);
+  }
+});
+
+test('SIGINT and SIGTERM remove the tree and cancel the process', { timeout: 10000 }, async (t) => {
+  for (const signal of ['SIGINT', 'SIGTERM']) {
+    const vueTscDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vue-tsc-signal-'));
+    trackTemp(t, vueTscDir);
+    const marker = path.join(vueTscDir, 'tree-path');
+    const child = spawn(process.execPath, ['-e', `
+      const fs = require('fs');
+      const path = require('path');
+      const { installVolar } = require(process.env.PREPARE);
+      installVolar({
+        vueTscDir: process.env.VUE_TSC_DIR,
+        expectedFiles: 2,
+        archive: new Map([
+          ['payload', 1],
+          ['extension/node_modules/get-intrinsic/package.json', 2],
+        ]),
+        extract(dir) {
+          fs.writeFileSync(path.join(dir, 'partial'), 'x');
+          fs.writeFileSync(process.env.TREE_MARKER, dir);
+          process.stdin.resume();
+          return new Promise(() => {});
+        },
+      }).catch((error) => {
+        console.error(error);
+        process.exit(1);
+      });
+    `], {
+      env: {
+        ...process.env,
+        PREPARE: preparePath,
+        VUE_TSC_DIR: vueTscDir,
+        TREE_MARKER: marker,
+      },
+    });
+    trackChild(t, child);
+    await waitForFile(marker, child);
+    const tree = fs.readFileSync(marker, 'utf8');
+    assert.equal(fs.readFileSync(path.join(tree, 'partial'), 'utf8'), 'x');
+    child.kill(signal);
+    const result = await collectExit(child);
+    assert.equal(result.signal, signal, result.err + result.out);
+    assert.equal(result.code, null);
+    assert.equal(fs.existsSync(tree), false);
+  }
 });
