@@ -83,9 +83,9 @@ function timerHost() {
 // on a map that removal has set to null. chunkProgress(processed, total) runs
 // before that timer, and a finished batch (processed === total) schedules no
 // continuation. Each addLayers call keeps its own processed/total count, so a
-// nested call cannot drop the outer continuation. Record a timer only while
-// that batch still has markers left, forward its extra arguments, and clear
-// it before map.remove().
+// nested call cannot drop the outer continuation. Record a timer only after
+// that batch returns, and only while it still has markers left. Forward its
+// extra arguments, and clear it before map.remove().
 function trackChunkTimeouts(group) {
   if (!group) return group;
   if (typeof group.addLayers !== "function") {
@@ -130,11 +130,13 @@ function trackChunkTimeouts(group) {
         batch.latest = schedule(next, nextArgs, arguments[1], batch);
         return batch.latest;
       };
+      let succeeded = false;
       try {
         fn.apply(undefined, args);
+        succeeded = true;
       } finally {
         host.setTimeout = previous;
-        retain(batch.latest, batch.remains);
+        if (succeeded) retain(batch.latest, batch.remains);
       }
     }, delay);
     return id;
@@ -172,12 +174,15 @@ function trackChunkTimeouts(group) {
       batch.latest = schedule(fn, args, arguments[1], batch);
       return batch.latest;
     };
+    let succeeded = false;
     try {
-      return originalAddLayers.apply(this, arguments);
+      const result = originalAddLayers.apply(this, arguments);
+      succeeded = true;
+      return result;
     } finally {
       host.setTimeout = previous;
       if (restoreProgress) restoreProgress();
-      retain(batch.latest, batch.remains);
+      if (succeeded) retain(batch.latest, batch.remains);
     }
   };
   group.cancelPendingChunks = function () {
