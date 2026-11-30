@@ -5,17 +5,20 @@ Base: 868f5d7caefd8d9a260ca240280e4e92de4d7e7b.
 At that base, Home called `$loadScript("/js/CanvasFlowmapLayer.js")` and did
 not wait for it. The loading flag was cleared in a trailing `.then` after
 `/api/cars`. A failed script download was not part of that chain, so it did
-not skip the loading reset and did not leave a script element that the next
-mount would wait on.
+not skip the loading reset. vue-plugin-load-script 2.0.1, which that base
+already used, left the failed script element in the document. The next
+`$loadScript` call found that element, attached more listeners, and its
+promise stayed pending because the error event had already fired. Rendering
+did not wait on that promise.
 
 c2c52c1 joined the script promise and `/api/cars` with `Promise.all`. The
 requests stay concurrent, and the flow layer is created only after both
-succeed. That commit also fed the rejection to `ElMessage.error(err.message)`.
-A failed download rejects with a DOM error event that has no message.
-element-plus 1.0.2-beta.65 throws on `ElMessage.error(undefined)`, which
-skipped the trailing loading reset. The failed script element stayed in the
-document, and the next mount attached listeners after its error event, so
-`Promise.all` never settled. Neither of those followed from 868f5d7.
+succeed. That is what made the stuck element block rendering. That commit
+also fed the rejection to `ElMessage.error(err.message)`. A failed download
+rejects with a DOM error event that has no message. element-plus
+1.0.2-beta.65 throws on `ElMessage.error(undefined)`, which skipped the
+trailing loading reset. The skipped reset was not present at 868f5d7. The
+element itself was already kept at that base.
 
 The loader rejection is now an Error that names the script. The failed script
 element is removed with `$unloadScript`, the cache vue-plugin-load-script
@@ -35,11 +38,13 @@ event and calls the installed `ElMessage.error`. Another removes the script
 through vue-plugin-load-script 2.0.1 and mounts again. They do not start a
 browser or call a backend or tile server.
 
-`npm run build` extracts vue-tsc 0.0.24's `volar.vsix` into a unique directory
-beside `volar`, waits for the Extract `close` event, and checks that all 3188
-archive files and `get-intrinsic` are present. It then renames that directory
-into place under an exclusive lock. `close` fires only after every entry is
-written; `finish`, which that package listens for, fires earlier. A failed
-check deletes the temporary directory and does not publish it. `unzipper` is
-loaded from vue-tsc's own install, so a nested layout still resolves. The
-lockfile is unchanged. No deployment is performed.
+`npm run build` extracts vue-tsc 0.0.24's `volar.vsix` into a child of a
+private staging directory, waits for the Extract `close` event, and checks
+that all 3188 archive files and `get-intrinsic` are present. It then renames
+that child into place under an exclusive lock file held in Node. `close`
+fires only after every entry is written; `finish`, which that package listens
+for, fires earlier. A failed check deletes the staging directory and does not
+publish it. The published root is mode 0755. `mkdtemp` is mode 0700, and that
+mode is not the published root. `unzipper` is resolved from the real path of
+vue-tsc's install, so a nested layout and a symlink to that install still
+resolve. The lockfile is unchanged. No deployment is performed.
