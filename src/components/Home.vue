@@ -80,10 +80,10 @@ function timerHost() {
 
 // leaflet.markercluster 1.5.0 schedules the rest of a chunkedLoading batch with
 // setTimeout and never clears that timer. The callback then reads getMinZoom
-// on a map that removal has set to null. The continuation is the last timer
-// scheduled in that turn. Record that one timer, forward its extra arguments,
-// and clear it before map.remove(). Timers scheduled earlier in the same turn
-// belong to listeners and are left alone.
+// on a map that removal has set to null. chunkProgress(processed, total) runs
+// before that timer, and a finished batch (processed === total) schedules no
+// continuation. Record a timer only while work remains, forward its extra
+// arguments, and clear it before map.remove().
 function trackChunkTimeouts(group) {
   if (!group) return group;
   if (typeof group.addLayers !== "function") {
@@ -99,8 +99,9 @@ function trackChunkTimeouts(group) {
   }
   const pending = new Set();
   let cancelled = false;
+  let workRemains = false;
   function retain(id) {
-    if (id == null) return;
+    if (id == null || !workRemains) return;
     if (cancelled) {
       clearTimer(id);
       return;
@@ -117,6 +118,7 @@ function trackChunkTimeouts(group) {
       }
       const previous = host.setTimeout;
       let latest = null;
+      workRemains = false;
       host.setTimeout = function (next) {
         const nextArgs = Array.prototype.slice.call(arguments, 2);
         latest = schedule(next, nextArgs, arguments[1]);
@@ -135,6 +137,30 @@ function trackChunkTimeouts(group) {
   group.addLayers = function () {
     const previous = host.setTimeout;
     let latest = null;
+    let restoreProgress = null;
+    workRemains = false;
+    const options = this.options;
+    if (options && typeof options === "object") {
+      const inherited = Object.getPrototypeOf(this);
+      // The default options object is shared. Shadow it on this instance
+      // before replacing chunkProgress, which addLayers reads once up front.
+      if (inherited && inherited.options === options) {
+        this.options = Object.create(options);
+      }
+      const target = this.options;
+      const hadOwn = Object.prototype.hasOwnProperty.call(target, "chunkProgress");
+      const originalProgress = target.chunkProgress;
+      target.chunkProgress = function (processed, total) {
+        workRemains = processed < total;
+        if (typeof originalProgress === "function") {
+          return originalProgress.apply(this, arguments);
+        }
+      };
+      restoreProgress = function () {
+        if (hadOwn) target.chunkProgress = originalProgress;
+        else delete target.chunkProgress;
+      };
+    }
     host.setTimeout = function (fn) {
       const args = Array.prototype.slice.call(arguments, 2);
       latest = schedule(fn, args, arguments[1]);
@@ -144,6 +170,7 @@ function trackChunkTimeouts(group) {
       return originalAddLayers.apply(this, arguments);
     } finally {
       host.setTimeout = previous;
+      if (restoreProgress) restoreProgress();
       retain(latest);
     }
   };
