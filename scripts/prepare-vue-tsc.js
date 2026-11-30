@@ -14,8 +14,8 @@ const path = require("path");
 // under os.tmpdir(), checks that directory against the pinned archive, and
 // returns it. The vue-tsc package is only read. scripts/vue-tsc.js loads
 // the compiler from the temporary directory for this process. The directory
-// is removed when the process exits, and on SIGINT or SIGTERM. The next
-// build extracts again. There is no shared directory.
+// is removed when the process exits. The next build extracts again. There
+// is no shared directory.
 const stagingPrefix = "vue-tsc-volar-";
 const liveTrees = new Set();
 let hooksReady = false;
@@ -79,16 +79,6 @@ function armTreeHooks() {
   if (hooksReady) return;
   hooksReady = true;
   process.on("exit", releaseLiveTrees);
-  for (const signal of ["SIGINT", "SIGTERM"]) {
-    process.once(signal, () => {
-      try {
-        releaseLiveTrees();
-      } catch (error) {
-        console.error(error);
-      }
-      process.kill(process.pid, signal);
-    });
-  }
 }
 
 async function archiveFiles(vsixPath, unzipper) {
@@ -189,7 +179,7 @@ function extractZip(vsixPath, dir, unzipper) {
 async function installVolar(options) {
   const archive = await loadArchive(options);
   if (!archive) throw new Error("pinned volar archive is required");
-  const tree = fs.mkdtempSync(path.join(os.tmpdir(), stagingPrefix));
+  const tree = fs.mkdtempSync(path.join(path.resolve(os.tmpdir()), stagingPrefix));
   armTreeHooks();
   liveTrees.add(tree);
   try {

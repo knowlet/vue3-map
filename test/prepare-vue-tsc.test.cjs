@@ -42,7 +42,11 @@ function stagingNames(vueTscDir) {
 }
 
 function assertTempTree(tree) {
-  assert.equal(fs.realpathSync(path.dirname(tree)), fs.realpathSync(os.tmpdir()));
+  assert.equal(path.isAbsolute(tree), true);
+  assert.equal(
+    fs.realpathSync(path.dirname(tree)),
+    fs.realpathSync(path.resolve(os.tmpdir()))
+  );
   assert.equal(path.basename(tree).startsWith(stagingPrefix), true);
   assert.equal(fs.lstatSync(tree).isSymbolicLink(), false);
 }
@@ -142,37 +146,6 @@ test('unzipper resolves beside the real package when vue-tsc is a symlink', (t) 
   );
 });
 
-function waitForFile(file, child) {
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    let watcher;
-    const finish = (error) => {
-      if (settled) return;
-      settled = true;
-      if (watcher) watcher.close();
-      child.removeListener('exit', onExit);
-      if (error) reject(error);
-      else resolve();
-    };
-    const onExit = (code, signal) => {
-      finish(new Error('exited ' + (signal || code) + ' before ' + path.basename(file)));
-    };
-    child.on('exit', onExit);
-    if (fs.existsSync(file)) {
-      finish();
-      return;
-    }
-    const dir = path.dirname(file);
-    const base = path.basename(file);
-    watcher = fs.watch(dir, (_event, name) => {
-      if (name && String(name) !== base) return;
-      if (fs.existsSync(file)) finish();
-    });
-    watcher.on('error', finish);
-    if (fs.existsSync(file)) finish();
-  });
-}
-
 test('a failed volar check deletes the temp directory', async (t) => {
   const vueTscDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vue-tsc-fail-'));
   trackTemp(t, vueTscDir);
@@ -189,8 +162,12 @@ test('a failed volar check deletes the temp directory', async (t) => {
     }),
     /does not match/
   );
+  assert.equal(path.isAbsolute(extracted), true);
   assert.equal(path.basename(extracted).startsWith(stagingPrefix), true);
-  assert.equal(fs.realpathSync(path.dirname(extracted)), fs.realpathSync(os.tmpdir()));
+  assert.equal(
+    fs.realpathSync(path.dirname(extracted)),
+    fs.realpathSync(path.resolve(os.tmpdir()))
+  );
   assert.equal(fs.existsSync(extracted), false);
   assert.equal(fs.existsSync(path.join(vueTscDir, 'volar')), false);
   assert.deepEqual(fs.readdirSync(vueTscDir), []);
@@ -267,8 +244,12 @@ test('a first install rejects a right count with one wrong size', async (t) => {
     }),
     /does not match/
   );
+  assert.equal(path.isAbsolute(extracted), true);
   assert.equal(fs.existsSync(extracted), false);
-  assert.equal(fs.realpathSync(path.dirname(extracted)), fs.realpathSync(os.tmpdir()));
+  assert.equal(
+    fs.realpathSync(path.dirname(extracted)),
+    fs.realpathSync(path.resolve(os.tmpdir()))
+  );
   assert.equal(fs.existsSync(path.join(vueTscDir, 'volar')), false);
   assert.deepEqual(fs.readdirSync(vueTscDir), []);
 });
@@ -374,7 +355,9 @@ test('the private tree is removed when the process exits', async (t) => {
         fs.writeFileSync(path.join(dir, 'payload'), 'a');
       },
     }).then((tree) => {
-      fs.writeFileSync(process.env.TREE_MARKER, tree);
+      const partial = process.env.TREE_MARKER + '.part';
+      fs.writeFileSync(partial, tree);
+      fs.renameSync(partial, process.env.TREE_MARKER);
       process.exit(0);
     }).catch((error) => {
       console.error(error);
@@ -392,6 +375,7 @@ test('the private tree is removed when the process exits', async (t) => {
   const result = await collectExit(child);
   assert.equal(result.code, 0, result.err + result.out);
   const tree = fs.readFileSync(marker, 'utf8');
+  assert.equal(path.isAbsolute(tree), true);
   assert.equal(fs.existsSync(tree), false);
   assert.deepEqual(fs.readdirSync(vueTscDir), ['tree-path']);
 });
@@ -415,51 +399,5 @@ test('a read-only package directory extracts into the system temp directory', as
     releaseTree(tree);
   } finally {
     fs.chmodSync(vueTscDir, 0o755);
-  }
-});
-
-test('SIGINT and SIGTERM remove the tree and cancel the process', { timeout: 10000 }, async (t) => {
-  for (const signal of ['SIGINT', 'SIGTERM']) {
-    const vueTscDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vue-tsc-signal-'));
-    trackTemp(t, vueTscDir);
-    const marker = path.join(vueTscDir, 'tree-path');
-    const child = spawn(process.execPath, ['-e', `
-      const fs = require('fs');
-      const path = require('path');
-      const { installVolar } = require(process.env.PREPARE);
-      installVolar({
-        vueTscDir: process.env.VUE_TSC_DIR,
-        expectedFiles: 2,
-        archive: new Map([
-          ['payload', 1],
-          ['extension/node_modules/get-intrinsic/package.json', 2],
-        ]),
-        extract(dir) {
-          fs.writeFileSync(path.join(dir, 'partial'), 'x');
-          fs.writeFileSync(process.env.TREE_MARKER, dir);
-          process.stdin.resume();
-          return new Promise(() => {});
-        },
-      }).catch((error) => {
-        console.error(error);
-        process.exit(1);
-      });
-    `], {
-      env: {
-        ...process.env,
-        PREPARE: preparePath,
-        VUE_TSC_DIR: vueTscDir,
-        TREE_MARKER: marker,
-      },
-    });
-    trackChild(t, child);
-    await waitForFile(marker, child);
-    const tree = fs.readFileSync(marker, 'utf8');
-    assert.equal(fs.readFileSync(path.join(tree, 'partial'), 'utf8'), 'x');
-    child.kill(signal);
-    const result = await collectExit(child);
-    assert.equal(result.signal, signal, result.err + result.out);
-    assert.equal(result.code, null);
-    assert.equal(fs.existsSync(tree), false);
   }
 });
