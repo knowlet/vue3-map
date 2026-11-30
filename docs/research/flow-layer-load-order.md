@@ -25,9 +25,10 @@ element is removed with `$unloadScript`, the cache vue-plugin-load-script
 2.0.1 consults on the next call. If that element is already gone, removal is
 success, so a second mount that loses the race does not report a removal
 failure. Loading is cleared in `finally`. Leaving Home marks that instance
-inactive, cancels the leaflet.markercluster 1.5.0 chunk continuation
-while that batch still has markers left, calls
-`map.remove()`, and ignores a script result that arrives later so it does not
+inactive and cancels the leaflet.markercluster 1.5.0 chunk continuation
+while that batch still has markers left. Each `addLayers` call tracks its own
+progress. Home then calls
+`map.remove()` and ignores a script result that arrives later so it does not
 notify or call `addTo` on the detached map. Those timers are not cleared by
 `clearLayers` or `onRemove`; the next batch would call `getMinZoom` on a null
 map.

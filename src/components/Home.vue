@@ -82,8 +82,10 @@ function timerHost() {
 // setTimeout and never clears that timer. The callback then reads getMinZoom
 // on a map that removal has set to null. chunkProgress(processed, total) runs
 // before that timer, and a finished batch (processed === total) schedules no
-// continuation. Record a timer only while work remains, forward its extra
-// arguments, and clear it before map.remove().
+// continuation. Each addLayers call keeps its own processed/total count, so a
+// nested call cannot drop the outer continuation. Record a timer only while
+// that batch still has markers left, forward its extra arguments, and clear
+// it before map.remove().
 function trackChunkTimeouts(group) {
   if (!group) return group;
   if (typeof group.addLayers !== "function") {
@@ -98,17 +100,21 @@ function trackChunkTimeouts(group) {
     return group;
   }
   const pending = new Set();
+  const progressUsers = new WeakMap();
   let cancelled = false;
-  let workRemains = false;
-  function retain(id) {
-    if (id == null || !workRemains) return;
+  function userProgress(fn) {
+    if (typeof fn !== "function") return fn;
+    return progressUsers.has(fn) ? progressUsers.get(fn) : fn;
+  }
+  function retain(id, remains) {
+    if (id == null || !remains) return;
     if (cancelled) {
       clearTimer(id);
       return;
     }
     pending.add(id);
   }
-  function schedule(fn, args, delay) {
+  function schedule(fn, args, delay, batch) {
     const id = setTimer(function () {
       const tracked = pending.delete(id);
       if (tracked && cancelled) return;
@@ -117,18 +123,18 @@ function trackChunkTimeouts(group) {
         return;
       }
       const previous = host.setTimeout;
-      let latest = null;
-      workRemains = false;
+      batch.remains = false;
+      batch.latest = null;
       host.setTimeout = function (next) {
         const nextArgs = Array.prototype.slice.call(arguments, 2);
-        latest = schedule(next, nextArgs, arguments[1]);
-        return latest;
+        batch.latest = schedule(next, nextArgs, arguments[1], batch);
+        return batch.latest;
       };
       try {
         fn.apply(undefined, args);
       } finally {
         host.setTimeout = previous;
-        retain(latest);
+        retain(batch.latest, batch.remains);
       }
     }, delay);
     return id;
@@ -136,9 +142,8 @@ function trackChunkTimeouts(group) {
   const originalAddLayers = group.addLayers;
   group.addLayers = function () {
     const previous = host.setTimeout;
-    let latest = null;
+    const batch = { remains: false, latest: null };
     let restoreProgress = null;
-    workRemains = false;
     const options = this.options;
     if (options && typeof options === "object") {
       const inherited = Object.getPrototypeOf(this);
@@ -149,29 +154,30 @@ function trackChunkTimeouts(group) {
       }
       const target = this.options;
       const hadOwn = Object.prototype.hasOwnProperty.call(target, "chunkProgress");
-      const originalProgress = target.chunkProgress;
-      target.chunkProgress = function (processed, total) {
-        workRemains = processed < total;
-        if (typeof originalProgress === "function") {
-          return originalProgress.apply(this, arguments);
-        }
+      const currentProgress = target.chunkProgress;
+      const user = userProgress(currentProgress);
+      const wrapped = function (processed, total) {
+        batch.remains = processed < total;
+        if (typeof user === "function") return user.apply(this, arguments);
       };
+      progressUsers.set(wrapped, user);
+      target.chunkProgress = wrapped;
       restoreProgress = function () {
-        if (hadOwn) target.chunkProgress = originalProgress;
+        if (hadOwn) target.chunkProgress = currentProgress;
         else delete target.chunkProgress;
       };
     }
     host.setTimeout = function (fn) {
       const args = Array.prototype.slice.call(arguments, 2);
-      latest = schedule(fn, args, arguments[1]);
-      return latest;
+      batch.latest = schedule(fn, args, arguments[1], batch);
+      return batch.latest;
     };
     try {
       return originalAddLayers.apply(this, arguments);
     } finally {
       host.setTimeout = previous;
       if (restoreProgress) restoreProgress();
-      retain(latest);
+      retain(batch.latest, batch.remains);
     }
   };
   group.cancelPendingChunks = function () {
