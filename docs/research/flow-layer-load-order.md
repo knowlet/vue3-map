@@ -41,47 +41,27 @@ event and calls the installed `ElMessage.error`. Another removes the script
 through vue-plugin-load-script 2.0.1 and mounts again. They do not start a
 browser or call a backend or tile server.
 
-`npm run build` runs `scripts/vue-tsc.js`, which extracts vue-tsc 0.0.24's
-`volar.vsix` into `node_modules/vue-tsc/.vue-tsc-volar`. That directory is
-not the `volar` path stock vue-tsc writes. The script does not create,
-replace, or delete a `volar` entry. It loads `typescript/lib/tsc.js` and
-resolves `./volar` requires made by `proxy.js` from the private directory,
-so the stock `vue-tsc.js` extractor never runs.
+`npm run build` runs `scripts/vue-tsc.js`. That script extracts vue-tsc
+0.0.24's `volar.vsix` into a new directory under `node_modules/vue-tsc`,
+named `.vue-tsc-volar-` plus random characters. `mkdtemp` creates it mode
+0700. It is not the `volar` path stock vue-tsc writes. The script does not
+create, replace, or delete a `volar` entry. It loads `typescript/lib/tsc.js`
+and resolves `./volar` requires made by `proxy.js` from that directory, so
+the stock `vue-tsc.js` extractor never runs. The directory is removed when
+the compiler process exits.
 
 Extraction waits for the Extract `close` event. `close` fires only after
 every entry is written; `finish`, which stock vue-tsc listens for, fires
-earlier. The fresh tree is accepted only when its paths and uncompressed
-sizes match the pinned archive (3188 files). `.extracted` is written in
-the staging directory only after that check, and it is not part of the
-check. The staging directory is mode 0700 from `mkdtemp` and is set to
-0755 before publication. Publication is one same-volume rename onto
-`.vue-tsc-volar` that fails if any filesystem entry already has that name.
-A failed check deletes the staging directory and does not publish.
+earlier. The directory is used only when its paths and uncompressed sizes
+match the pinned archive (3188 files). A failed check deletes it. There is
+no shared published tree, no rename, and no lock. The next build extracts
+again. `unzipper` is resolved from the real path of vue-tsc's install, so a
+nested layout and a symlink to that install still resolve. The lockfile is
+unchanged. No deployment is performed.
 
-The same path and size check is used when `.vue-tsc-volar` is already
-present and when the rename reports that the name is taken. An existing
-tree is never modified, so a matching unmarked tree does not gain a marker
-and a read-only tree is compared to the archive on every build. `EEXIST`
-and `ENOTEMPTY`, and `EPERM` on Windows, mean the name may already be
-there. A matching tree is kept and the staging copy is discarded. Any
-other entry at the name, including an empty directory, a regular file, or
-a dangling symlink, is reported and left in place. `EPERM` is rethrown
-when no filesystem entry exists at the destination. `unzipper` is resolved
-from the real path of vue-tsc's install, so a nested layout and a symlink
-to that install still resolve. The lockfile is unchanged. No deployment is
-performed.
-
-Limits. The comparison is paths and sizes, not file hashes. A crash after
-the staging directory is created and before the rename leaves that
-`.vue-tsc-volar-*` directory behind; a later build does not remove it,
-because another build may still be writing one. A non-matching entry
-already at `.vue-tsc-volar` is reported and left. The script does not
-remove a stock `volar` left by an older build or by running the stock bin,
-and it does not wait for that bin. The rename is same-volume because the
-staging directory is a sibling; a cross-device error is rethrown, and there
-is no fallback to a rename that replaces the destination. The Linux
-no-replace rename was run here. The macOS and Windows builds of that helper
-were not. If the helper cannot be loaded, installation stops. A crash
-during the rename on a filesystem that does not apply it atomically can
-leave a partial `.vue-tsc-volar`, which a later build reports and does not
-repair.
+Limits. The comparison is paths and sizes, not file hashes. Each build
+extracts the archive again. A crash after the temporary directory is
+created and before the process exits can leave that `.vue-tsc-volar-*`
+directory behind. A later build does not remove it, because another build
+may still be extracting one. The script does not remove a stock `volar`
+left by an older build or by running the stock bin.
