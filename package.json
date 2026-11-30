@@ -2,7 +2,8 @@
   "version": "0.0.0",
   "scripts": {
     "dev": "vite",
-    "build": "vue-tsc --noEmit --skipLibCheck && vite build",
+    "test": "node --test test/*.test.cjs",
+    "build": "node scripts/vue-tsc.js --noEmit --skipLibCheck && vite build",
     "serve": "vite preview"
   },
   "dependencies": {
