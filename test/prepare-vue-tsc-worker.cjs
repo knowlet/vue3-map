@@ -50,6 +50,13 @@ async function main() {
   await installVolar({
     vueTscDir,
     expectedFiles: 2,
+    archive: new Map([
+      ['payload', Buffer.byteLength(label)],
+      [
+        'extension/node_modules/get-intrinsic/package.json',
+        Buffer.byteLength(label + '\n'),
+      ],
+    ]),
     extract(dir) {
       writeComplete(dir, label);
     },

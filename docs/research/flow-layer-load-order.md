@@ -41,22 +41,32 @@ event and calls the installed `ElMessage.error`. Another removes the script
 through vue-plugin-load-script 2.0.1 and mounts again. They do not start a
 browser or call a backend or tile server.
 
-`npm run build` extracts vue-tsc 0.0.24's `volar.vsix` into a child of a
-private staging directory, waits for the Extract `close` event, and checks
-that all 3188 archive files and `get-intrinsic` are present. It then renames
-that child onto `volar` with one `rename`. A tree vue-tsc already extracted,
-with no `.extracted` marker, is reused when its paths and sizes match the
-pinned archive, and the marker is added. If the rename finds a complete tree
-already there, the private copy is discarded and the build succeeds. An empty
-or partial `volar` found before publication is reported and left in place. On
-Windows, `EPERM` from that rename is a collision when the destination exists:
-a complete tree is kept, and an incomplete one is reported. `EPERM` with no
-destination is rethrown. `close` fires only after
-every entry is written; `finish`, which that package listens for, fires
-earlier. A failed check deletes the staging directory and does not publish
-it. The staged child is mode 0755 before it is published. `mkdtemp` is mode
-0700, and that mode is not the published root. A complete tree that is
-already readable is used as it is, without a permission change. `unzipper`
-is resolved from the real path of vue-tsc's install, so a nested layout and
-a symlink to that install still resolve. The lockfile is unchanged. No
-deployment is performed.
+`npm run build` extracts vue-tsc 0.0.24's `volar.vsix` into a private
+directory, waits for the Extract `close` event, and checks that all 3188
+archive files and `get-intrinsic` are present. It writes `.extracted` only
+in that private directory, sets the directory to mode 0755, and publishes
+it by creating `volar` as a symlink. The symlink call fails if that name
+already exists, so an empty directory created in the gap is left in place.
+`mkdtemp` is mode 0700. That directory is the private tree. `close` fires
+only after every entry is written; `finish`, which that package listens
+for, fires earlier. A failed check deletes the private directory.
+
+A tree is accepted only when its paths and sizes match the pinned archive.
+The marker is not part of that check. The same check is used when `volar`
+is already present and when publication finds the name taken. An existing
+tree is never modified, so a matching unmarked tree does not gain a marker
+and a read-only tree is compared to the archive on every build. `EEXIST`
+and `ENOTEMPTY`, and `EPERM` on Windows, mean the name may already be
+there. A matching tree is kept and the private copy is discarded. Anything
+else present is reported and left in place. `EPERM` with no directory at
+the name is rethrown. A tree that is already readable is used without a
+permission change. `unzipper` is resolved from the real path of vue-tsc's
+install, so a nested layout and a symlink to that install still resolve.
+The lockfile is unchanged. No deployment is performed.
+
+Limits. The comparison is paths and sizes, not file hashes. A crash after
+the private directory is created and before the symlink leaves that
+directory behind; a later build does not remove it, because another build
+may still be writing one. The script does not repair a `volar` that is
+present and does not match, and it does not wait for stock vue-tsc to
+finish writing one.
