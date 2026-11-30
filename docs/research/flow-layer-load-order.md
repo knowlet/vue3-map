@@ -2,24 +2,28 @@
 
 Base: 868f5d7caefd8d9a260ca240280e4e92de4d7e7b.
 
-Home mounted started loading CanvasFlowmapLayer.js but ignored its promise. A
-fast /api/cars response could call L.canvasFlowmapLayer before the script had
-registered the factory, fail, and leave the flow map unrendered. Script failures
-were not connected to the page's error/loading lifecycle either.
+Home joins CanvasFlowmapLayer.js and /api/cars with Promise.all. The requests
+stay concurrent, and the flow layer is created only after both succeed.
 
-Join script loading and the API request with Promise.all. They remain concurrent,
-but rendering starts only after both succeed. Either failure goes through the
-existing error handler and clears loading; a later success cannot render after
-the combined promise failed.
+A failed download rejects with a DOM error event that has no message.
+element-plus 1.0.2-beta.65 throws on ElMessage.error(undefined), which used to
+skip the loading reset. The loader rejection is converted to an Error that
+names the script. The failed script element is removed with $unloadScript, the
+same cache vue-plugin-load-script 2.0.1 consults on the next call, so a later
+mount creates a new element instead of listening to one whose error event has
+already fired. Loading is cleared in finally. Leaving Home marks that instance
+inactive, calls map.remove(), and ignores a script result that arrives later
+so it does not notify or call addTo on the detached map.
 
-Dependency-free Node tests execute the actual Home.vue mounted script with
-controlled deferred promises and fake Leaflet/API boundaries. The original code
-fails the fast-API and script-rejection cases, while the script-first control
-passes. Four final tests pass, including API rejection. These are lifecycle unit
-tests, not visual/browser acceptance, and contact no real backend or tile server.
+Node tests run the Home.vue script with fake Leaflet and API boundaries. A
+failure test rejects the loader with a DOM error event and calls the installed
+ElMessage.error. Another removes the script through vue-plugin-load-script
+2.0.1 and mounts again. A third leaves the page while the script is still
+loading. They do not start a browser or call a backend or tile server.
 
-Validation: npm ci with the unchanged lockfile; npm test; direct vite build.
-The full npm run build remains blocked by the pre-existing vue-tsc distribution
-requiring an unavailable get-intrinsic module. Running that command with the
-unchanged baseline Home.vue produces the same failure. No dependencies or
-build checks are weakened to hide it; no deployment is performed.
+npm run build extracts vue-tsc 0.0.24's volar.vsix and waits for the Extract
+close event before vue-tsc runs. That package listens for finish, which fires
+before the rest of the archive is written; get-intrinsic is one of the files
+still queued, and the process then exits on the missing module and keeps the
+partial tree. close fires only after every entry is written. The lockfile is
+unchanged. No deployment is performed.
